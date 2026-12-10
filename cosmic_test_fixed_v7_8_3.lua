@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.3 candidate: current unlocked summon amounts and native banner refresh. Run the entire bundle.
+-- Cosmic Hub v7.8.5: Auto Abilities master toggle and Tower target priority. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_3_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_5_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -150,10 +150,61 @@ function Boot:beginTransition(id)
     if self.phase ~= "transition" or (id ~= nil and id ~= self.transitionId) then self.waitStartedAt = os.clock() end
     self.phase, self.transitionId = "transition", id
 end
-function Boot:arriveTransition()
-    if not self:current() then return end
-    self.phase, self.waitStartedAt, self.transitionId = "ready", nil, nil
+function Boot:finishLoadingWait()
+    self.phase, self.waitStartedAt, self.transitionId, self.dataWaitGui = "ready", nil, nil, nil
     self:setStatus("Game loading completed. Recovery is standing by.")
+end
+function Boot:arriveTransition()
+    if not self:current() or self.phase == "data_wait" then return end
+    if not self.startupComplete and not (self.runtime and self.runtime.ready == true) then
+        self.phase, self.waitStartedAt, self.transitionId = "startup", self.startedAt, nil
+        self:setStatus("Waiting for hub initialization.")
+        return
+    end
+    self.startupComplete = true
+    self:finishLoadingWait()
+end
+function Boot:awaitingInput()
+    local login = self.runtime and self.runtime.loginGui
+    return login and login.Parent ~= nil
+end
+function Boot:startupReady(player)
+    if not (self.runtime and self.runtime.ready == true) then return false end
+    local ok, loaded = pcall(function()
+        local char = player and player.Character
+        return game:IsLoaded() and player ~= nil and player.Parent == Players and player:FindFirstChild("PlayerGui") ~= nil
+            and char ~= nil and char:FindFirstChild("HumanoidRootPart") ~= nil and RS:FindFirstChild("Network") ~= nil
+    end)
+    return ok and loaded
+end
+function Boot:currentDataWaitGui(player)
+    local runtime = self.runtime
+    local state = runtime and runtime.dataReadiness
+    if not (runtime and runtime.ready == true and player and player.Parent == Players and state
+        and state.player == player and state.placeId == game.PlaceId and state.jobId == game.JobId)
+        or self:awaitingInput() then return nil end
+    if state.fullStoreAppliedAt ~= nil then return nil end
+    local gui = player:FindFirstChild("PlayerGui")
+    if not gui then return nil end
+    if self.dataObservedGui ~= gui or self.dataObservedRuntime ~= runtime then
+        self.dataObservedGui, self.dataObservedRuntime, self.nativeGuiSeen = gui, runtime, false
+    end
+    if self.nativeGuiSeen then return nil end
+    for _, child in ipairs(gui:GetChildren()) do
+        local probe = (child.Name == "ScreenBoundsProbe" or child.Name == "SafeAreaProbe") and child:IsA("ScreenGui")
+        if child ~= runtime.gui and not probe then
+            self.nativeGuiSeen = true
+            return nil
+        end
+    end
+    local sharedRoot = RS:FindFirstChild("Shared")
+    if not sharedRoot then return gui, "Waiting for native Shared replication." end
+    local failure, client = state.replicatorFailure, RS:FindFirstChild("Client")
+    if failure and client and failure.shared == sharedRoot and failure.client == client
+        and (client:FindFirstChild("replicator") == failure.source or client:FindFirstChild("Replicator") == failure.source) then
+        return gui, "Native replicator did not initialize. Waiting for game data."
+    end
+    return nil
 end
 function Boot:claimAutomaticAttempt(player)
     local key = string.format("CosmicRecoveryAttempts_%d_%d", player.UserId, game.GameId)
@@ -185,13 +236,17 @@ function Boot:rejoin(reason)
     if not player or player.Parent ~= Players or not finite(place) or place <= 0 or type(job) ~= "string" or job == "" then
         self:setStatus("Rejoin unavailable: the current player/server has not loaded yet."); return false
     end
-    local request = { player = player, place = place, job = job, startedAt = os.clock(), preparing = true, reason = reason, waitAt = self.waitStartedAt, phase = self.phase }
+    local request = { player = player, place = place, job = job, startedAt = os.clock(), preparing = true,
+        reason = reason, waitAt = self.waitStartedAt, phase = self.phase, dataWaitGui = self.dataWaitGui }
     self.request = request
     local function owns()
         return self:current() and self.request == request and Players.LocalPlayer == player
             and player.Parent == Players and game.PlaceId == place and game.JobId == job
-            and (reason == "manual" or (self.enabled and request.waitAt ~= nil and self.waitStartedAt == request.waitAt
-                and self.phase == request.phase and os.clock() - request.waitAt >= self.timeout))
+            and (reason == "manual" or (self.enabled and not self:awaitingInput() and request.waitAt ~= nil
+                and self.waitStartedAt == request.waitAt and self.phase == request.phase
+                and os.clock() - request.waitAt >= self.timeout
+                and (request.phase ~= "startup" or not self:startupReady(player))
+                and (request.phase ~= "data_wait" or self:currentDataWaitGui(player) == request.dataWaitGui)))
     end
     local preferencesSaved = true
     if self.flush then
@@ -229,6 +284,9 @@ function Boot:tick()
     if not self:current() then return end
     local player = self:refreshPlayer()
     local now = os.clock()
+    if self.observedPlayer ~= player then
+        self.observedPlayer, self.dataObservedGui, self.nativeGuiSeen = player, nil, false
+    end
     if self.request then
         if not self.request.preparing and not self.request.inNative and now - self.request.startedAt >= 30 then
             self.uncertainFailures = true
@@ -236,15 +294,20 @@ function Boot:tick()
         end
         return
     end
-    if self.phase == "startup" then
-        local ready, loaded = pcall(function()
-            local char = player and player.Character
-            return game:IsLoaded() and player ~= nil and player.Parent == Players and player:FindFirstChild("PlayerGui") ~= nil
-                and char ~= nil and char:FindFirstChild("HumanoidRootPart") ~= nil and RS:FindFirstChild("Network") ~= nil
-        end)
-        if ready and loaded then self:arriveTransition() end
+    if self.phase == "startup" and self:startupReady(player) then
+        self:arriveTransition()
     end
-    if player and self.enabled and self.waitStartedAt and now - self.waitStartedAt >= self.timeout and now >= self.nextAutoAt then
+    if self.phase == "ready" or self.phase == "data_wait" then
+        local dataGui, status = self:currentDataWaitGui(player)
+        if dataGui and (self.phase ~= "data_wait" or self.dataWaitGui ~= dataGui) then
+            self.phase, self.waitStartedAt, self.dataWaitGui = "data_wait", now, dataGui
+            self:setStatus(status)
+        elseif not dataGui and self.phase == "data_wait" then
+            self:finishLoadingWait()
+        end
+    end
+    if player and self.enabled and not self:awaitingInput() and self.waitStartedAt
+        and now - self.waitStartedAt >= self.timeout and now >= self.nextAutoAt then
         self.nextAutoAt = now + 30
         task.spawn(function()if self:current() then self:rejoin("timeout") end end)
     end
@@ -280,7 +343,7 @@ return Boot
 ]=]
 local hubSource = [=[
 local SessionRecovery = ...
--- COSMIC: maintained copy v7.8.3, 2026-12-09. Prior versions unchanged.
+-- COSMIC: maintained copy v7.8.5, 2026-12-09. Prior versions unchanged.
 -- Probe-verified native RaidRun bases/offers; confirmed joining and automatic catalog refresh.
 -- All persistent controls autosave and restore; saved automation toggles resume on rerun.
 -- Live unlock source: ClientRaidOfferService.Standing.opened_tier (probe confirmed).
@@ -594,6 +657,7 @@ local REAL_PLAYER_USER_ID = tonumber(LocalPlayer and LocalPlayer.UserId or 0) or
 -- Tabela única para helpers de uso local: mantém o chunk abaixo do limite
 -- de 200 registradores locais do Luau.
 local Hub = {}
+Runtime.dataReadiness = { player = LocalPlayer, placeId = game.PlaceId, jobId = game.JobId }
 -- v7.6.1 RECOVERY BINDING
 if type(SessionRecovery) == "table" and type(SessionRecovery.bind) == "function" then
     Hub.sessionRecovery, Runtime.recovery = SessionRecovery, SessionRecovery
@@ -2292,10 +2356,22 @@ local function safeRequire(inst)
     if typeof(inst) ~= "Instance" or not inst:IsA("ModuleScript") then
         return nil
     end
+    -- Do not start native modules while their Shared dependency is unreplicated.
+    local sharedRoot = ReplicatedStorage:FindFirstChild("Shared")
+    if not sharedRoot then return nil end
+    local client = ReplicatedStorage:FindFirstChild("Client")
+    local critical = client and inst.Parent == client and (inst.Name == "replicator" or inst.Name == "Replicator")
     local ok, res = pcall(require, inst)
-    if ok then
-        return res
+    local state = Runtime and Runtime.dataReadiness
+    if state and critical and Runtime.alive and ReplicatedStorage:FindFirstChild("Shared") == sharedRoot
+        and ReplicatedStorage:FindFirstChild("Client") == client and inst.Parent == client then
+        if ok then
+            if state.replicatorFailure and state.replicatorFailure.source == inst then state.replicatorFailure = nil end
+        else
+            state.replicatorFailure = { source = inst, shared = sharedRoot, client = client, at = os.clock() }
+        end
     end
+    if ok then return res end
     return nil
 end
 
@@ -2869,7 +2945,7 @@ local function resolveWorldDisplayName(worldId)
     return Config.VerifiedWorldNames[worldId] or worldId
 end
 
--- v7.8.3 NATIVE SUMMONS
+-- v7.8.4 NATIVE SUMMONS
 -- Exact UI contracts observed in the focused live report. No module/network discovery.
 Hub.summonRead = function(operation)
     local ok,value=pcall(operation)
@@ -2914,12 +2990,14 @@ Hub.summonVisibleWithin = function(object,root)
     return false
 end
 Hub.readNativeSummons = function(countsOnly)
-    local snapshot={banners={},catalogAvailable=false,maxCount=nil,reason="unavailable"}
+    local snapshot={banners={},catalogAvailable=false,catalogState="missing",maxCount=nil,reason="unavailable",owner=LocalPlayer,uiMountedAtEnd=false}
     local pg=Hub.summonChild(LocalPlayer,"PlayerGui")
     local root=Hub.summonChild(pg,"Banner")
+    snapshot.playerGui,snapshot.endPlayerGui,snapshot.root,snapshot.endRoot=pg,pg,root,root
     if not root then return snapshot end
     local window=Hub.summonChild(root,"BannerWindow")
     local content=Hub.summonPath(window,{"Banner","Window","Content"})
+    snapshot.uiMountedAtEnd=content~=nil
     local currentLabel=Hub.summonPath(content,{"Upgrades","HatchUpgradeReveal","Content","Cards","SummonSize","Button","Lines","Change","Current"})
     local currentText=Hub.summonText(currentLabel)
     local currentCount=type(currentText)=="string"and Hub.summonPositiveInteger(currentText:match("^%s*[xX]%s*(%d+)%s*$"))or nil
@@ -2942,6 +3020,7 @@ Hub.readNativeSummons = function(countsOnly)
     local scroller
     if not countsOnly then
         scroller=Hub.summonPath(content,{"BannerList","Scroller"})
+        if scroller then snapshot.catalogState="unreadable"end
         local children=scroller and Hub.summonRead(function()return scroller:GetChildren()end)
         local seen={}
         if type(children)=="table"then
@@ -2963,8 +3042,12 @@ Hub.readNativeSummons = function(countsOnly)
                 snapshot.banners[#snapshot.banners+1]={Id=id,DisplayName=title,Title=title.." ("..id..")"}
             end
             snapshot.catalogAvailable=#snapshot.banners>0 and not snapshot.catalogTruncated
+            snapshot.catalogState=snapshot.catalogTruncated and"truncated"or(snapshot.catalogAvailable and"ready"or"empty")
         end
     end
+    snapshot.endPlayerGui=Hub.summonChild(LocalPlayer,"PlayerGui")
+    snapshot.endRoot=Hub.summonChild(snapshot.endPlayerGui,"Banner")
+    snapshot.uiMountedAtEnd=Hub.summonPath(Hub.summonChild(snapshot.endRoot,"BannerWindow"),{"Banner","Window","Content"})~=nil
     -- Treat replaced/detached UI as unavailable, including replacements during reads.
     if Hub.summonChild(LocalPlayer,"PlayerGui")~=pg or Hub.summonChild(pg,"Banner")~=root
         or Hub.summonChild(root,"BannerWindow")~=window
@@ -2992,8 +3075,47 @@ Hub.resolveSummonCount = function(value,snapshot)
     if count>snapshot.maxCount then return nil,"locked_count"end
     return count
 end
-Hub.resolveSummonRequest = function(bannerEntry,value)
+Hub.copySummonSessionState = function(source)
+    local result={maxCount=source.maxCount,banners={},catalogAvailable=true,reason=nil,verifiedAt=source.verifiedAt}
+    for _,entry in ipairs(source.banners or{})do result.banners[#result.banners+1]={Id=entry.Id,Title=entry.Title,DisplayName=entry.DisplayName}end
+    return result
+end
+Hub.readSummonState = function()
     local native=Hub.readNativeSummons()
+    local cached=Hub.summonSessionCache
+    if cached and(cached.owner~=native.owner or cached.playerGui~=native.playerGui or cached.playerGui~=native.endPlayerGui
+        or(native.endRoot and native.endRoot~=cached.root))then
+        Hub.summonSessionCache,cached=nil,nil
+    end
+    native.fromCache,native.nativeSource=false,"live"
+    if native.maxCount and native.reason==nil and native.catalogAvailable then
+        local stored=Hub.copySummonSessionState(native)
+        stored.owner,stored.playerGui,stored.root,stored.verifiedAt=native.owner,native.playerGui,native.root,os.clock()
+        Hub.summonSessionCache=stored
+        native.verifiedAt=stored.verifiedAt
+        return native
+    end
+    local contradicts=cached and((native.currentCount and native.currentCount<cached.maxCount)
+        or(native.pickerCount and native.pickerCount<cached.maxCount)
+        or(native.currentCount and native.pickerCount and native.currentCount~=native.pickerCount))
+    local badMounted=native.uiMountedAtEnd and(not native.maxCount or native.reason~=nil
+        or(native.catalogState~="ready"and native.catalogState~="missing"))
+    if contradicts or badMounted then
+        Hub.summonSessionCache=nil
+        return native
+    end
+    if cached and native.maxCount and native.reason==nil and native.catalogState=="missing"then
+        cached.maxCount,cached.verifiedAt=native.maxCount,os.clock()
+    elseif not(cached and not native.uiMountedAtEnd)then
+        return native
+    end
+    local result=Hub.copySummonSessionState(cached)
+    result.fromCache,result.nativeSource=true,"session_cache"
+    return result
+end
+Hub.resolveSummonRequest = function(bannerEntry,value)
+    local native=Hub.readSummonState()
+    Hub.summonLastRequestState=native
     local count,reason=Hub.resolveSummonCount(value,native)
     if not count then return nil,reason end
     if not native.catalogAvailable then return nil,"catalog_unavailable"end
@@ -3007,10 +3129,10 @@ Hub.summonCountReasonText = function(reason)
     if reason=="invalid_count"then return L("Selecione uma quantidade válida para invocar.","Select a valid summon amount.")end
     return L("Abra o menu de invocação do jogo para ler o limite atual.","Open the game's Summons menu to read the current unlocked limit.")
 end
--- END v7.8.3 NATIVE SUMMONS
+-- END v7.8.4 NATIVE SUMMONS
 
 Hub.getBannerWorlds = function(native)
-    native=native or Hub.readNativeSummons()
+    native=native or Hub.readSummonState()
     if native.catalogAvailable then
         Hub.summonLastCatalog=native.banners
         return native.banners
@@ -4142,6 +4264,8 @@ Hub.processPlayerStorePayload = function(arg1, arg2)
     local inventoryChanged = false
     local raidProgressChanged = false
     if arg1 == "" and type(arg2) == "table" then
+        local readiness = Runtime and Runtime.dataReadiness
+        if readiness then readiness.fullStoreReceiptAt = os.clock() end
         local data = arg2
         Hub.replaceRaidProgress(data)
         if type(data.Items) == "table" then
@@ -4180,6 +4304,7 @@ Hub.processPlayerStorePayload = function(arg1, arg2)
         updateQuestProgressDisplay()
         if inventoryChanged then Hub.notifyInventoryUpdated() end
         Hub.notifyRaidProgressUpdated()
+        if readiness then readiness.fullStoreAppliedAt = os.clock() end
         return
     end
 
@@ -4263,9 +4388,12 @@ end
 local function requestPlayerStoreSnapshot()
     local storeRemote = getNetworkRemote(Config.Remotes.PlayerStoreLiveData)
     if storeRemote and storeRemote:IsA("RemoteEvent") then
+        local readiness = Runtime and Runtime.dataReadiness
+        if readiness then readiness.storeRequestAt = os.clock() end
         local ok, err = pcall(function()
             storeRemote:FireServer("snapshot")
         end)
+        if readiness then readiness.storeRequestSent = ok end
         if not ok then Hub.reportError("store snapshot request", err) end
         return ok
     end
@@ -6898,10 +7026,14 @@ Hub.refreshIncomingNetworkListeners = function()
                 if binding.connection then binding.connection:Disconnect() end
                 binding.remote = remote
                 binding.connection = Runtime.connect(remote.OnClientEvent, function(...)
+                    if name == Config.Remotes.PlayerStoreLiveData and (binding.remote ~= remote or getNetworkRemote(name) ~= remote) then return end
                     local ok, err = pcall(binding.callback, ...)
                     if not ok then Hub.reportError("incoming " .. name, err) end
                 end)
-                if binding.connection and name == Config.Remotes.PlayerStoreLiveData then requestPlayerStoreSnapshot() end
+                if binding.connection and name == Config.Remotes.PlayerStoreLiveData then
+                    if Runtime.dataReadiness then Runtime.dataReadiness.storeBoundAt = os.clock() end
+                    requestPlayerStoreSnapshot()
+                end
             end
         elseif binding.connection then
             binding.connection:Disconnect()
@@ -8585,6 +8717,7 @@ local function tryCastChampionAbilities(forceBurst, stillCurrent)
     local function current()
         local currentMap, currentStage, currentRaid = Hub.combatChestWorld()
         return Runtime.alive and (not stillCurrent or stillCurrent())
+            and UI.AutoAbilitiesToggle and UI.AutoAbilitiesToggle.Value == true
             and getCharacter() == character and getCharacterRoot() == root
             and currentMap == map and currentStage == stage and currentRaid == raid
             and (Hub.worldCacheEpoch or 0) == worldEpoch
@@ -8832,6 +8965,215 @@ end
 
 -- Executa invocação 1x ou 10x diretamente via PullFromBanner(bannerId, exactCount, boosterArg)
 -- Isso pula 100% a cutscene de abertura e já retorna a tabela exata dos Champions obtidos!
+-- v7.8.4 SUMMON DIAGNOSTICS
+function Hub.limitSummonDiagnosticText(text, limit)
+    if #text <= limit then return text end
+    local firstOmitted = limit - 2
+    while firstOmitted > 1 do
+        local byte = string.byte(text, firstOmitted)
+        if byte < 128 or byte >= 192 then break end
+        firstOmitted -= 1
+    end
+    return string.sub(text, 1, firstOmitted - 1) .. "..."
+end
+
+function Hub.sanitizeSummonDiagnosticScalar(value, limit)
+    local kind = type(value)
+    if kind == "boolean" then return value end
+    if kind == "number" then
+        if value > -math.huge and value < math.huge then return value end
+        return nil
+    end
+    if kind ~= "string" then return nil end
+
+    local text = Hub.limitSummonDiagnosticText(value, 2048):gsub("[%c]", " "):gsub("%s+", " ")
+    text = text:match("^%s*(.-)%s*$")
+    if text == "" then return nil end
+    local lower = string.lower(text)
+    local privateLabels = {
+        "auth", "authorization", "auth[%s_%-]*token", "auth[%s_%-]*cookie", "cookie[s]?", "credential[s]?",
+        "secret", "secret[%s_%-]*key", "password", "token", "api[%s_%-]*key", "access[%s_%-]*token",
+        "refresh[%s_%-]*token", "session[%s_%-]*token",
+        "account[%s_%-]*id", "user[%s_%-]*id", "player[%s_%-]*id", "champion[%s_%-]*uid", "uid", "roblosecurity",
+    }
+    for _, label in ipairs(privateLabels) do
+        local keyPattern = "%f[%w]" .. label .. "[\"']?%s*"
+        if lower:find(keyPattern .. "[:=\"']") or lower:find(keyPattern .. "%d") then
+            return "[redacted diagnostic text]"
+        end
+    end
+    if lower:find("%f[%w]bearer%s+[%w%p]") then return "[redacted diagnostic text]" end
+    text = text:gsub("[Hh][Tt][Tt][Pp][Ss]?://%S+", "[redacted URL]")
+    text = text:gsub("%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x", "[redacted ID]")
+    text = text:gsub("%d+", function(digits)
+        return #digits >= 8 and "[redacted ID]" or digits
+    end)
+    return Hub.limitSummonDiagnosticText(text, limit)
+end
+
+function Hub.readSummonDiagnosticField(record, name)
+    local value = rawget(record, name)
+    if value == nil then value = rawget(record, name:sub(1, 1):upper() .. name:sub(2)) end
+    if value == nil then value = rawget(record, name:upper()) end
+    return value
+end
+
+function Hub.collectSummonDiagnosticFields(response, diagnostics, prefix, depth)
+    for _, name in ipairs({"error", "code", "message", "reason", "status", "retryAfter", "retry_after", "cooldown"}) do
+        local value = Hub.readSummonDiagnosticField(response, name)
+        local key = prefix .. name
+        if depth < 2 and type(value) == "table" and (name == "error" or name == "reason") then
+            Hub.collectSummonDiagnosticFields(value, diagnostics, key .. ".", depth + 1)
+        else
+            diagnostics[key] = Hub.sanitizeSummonDiagnosticScalar(value, 200)
+        end
+    end
+end
+
+function Hub.recordSummonOutcome(context, transportOk, response)
+    local entry = {
+        timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+        context = {},
+        transportOk = transportOk == true,
+        responseType = type(response),
+        shape = {},
+        diagnostics = {},
+    }
+    if type(context) == "table" then
+        for _, name in ipairs({
+            "bannerId", "requestedCount", "boosterMode", "boosterArg", "observedMax",
+            "delaySeconds", "elapsedSeconds", "luckBoosters", "superLuckBoosters",
+        }) do
+            entry.context[name] = Hub.sanitizeSummonDiagnosticScalar(rawget(context, name), 100)
+        end
+        local nativeSource = rawget(context, "nativeSource")
+        if nativeSource == "live" or nativeSource == "session_cache" then entry.context.nativeSource = nativeSource end
+    end
+    if entry.responseType == "table" then
+        local success = Hub.readSummonDiagnosticField(response, "success")
+        local results = Hub.readSummonDiagnosticField(response, "results")
+        if type(success) == "boolean" then entry.success = success end
+        if type(results) == "table" then entry.resultsCount = rawlen(results) end
+        Hub.collectSummonDiagnosticFields(response, entry.diagnostics, "", 0)
+
+        local known = {}
+        for _, name in ipairs({
+            "success", "results", "error", "code", "message", "reason", "status", "retryAfter", "retry_after", "cooldown",
+        }) do
+            known[name:lower()] = true
+            local value = Hub.readSummonDiagnosticField(response, name)
+            if value ~= nil then entry.shape[name] = type(value) end
+        end
+        local scanned = 0
+        for key, value in next, response do
+            if scanned >= 32 then
+                entry.shapeTruncated = true
+                break
+            end
+            scanned += 1
+            -- Unrecognized keys can themselves contain identifiers. Retain only their value types.
+            if type(key) ~= "string" or #key > 20 or not known[key:lower()] then
+                local typeLabel = "other." .. type(value)
+                entry.shape[typeLabel] = (entry.shape[typeLabel] or 0) + 1
+            end
+        end
+    elseif entry.responseType == "string" then
+        entry.diagnostics.response = Hub.sanitizeSummonDiagnosticScalar(response, 200)
+    end
+
+    local history = Hub.summonDiagnosticsHistory or {}
+    Hub.summonDiagnosticsHistory = history
+    if #history >= 12 then table.remove(history, 1) end
+    table.insert(history, entry)
+    return entry
+end
+
+function Hub.summonFailureSummary(entry)
+    if type(entry) ~= "table" then
+        return L("A invocação retornou uma resposta inesperada.", "The summon returned an unexpected response.")
+    end
+    local diagnostics = entry.diagnostics
+    local detail = diagnostics.response
+    local code
+    for _, prefix in ipairs({"", "error.", "reason.", "error.error.", "error.reason.", "reason.error.", "reason.reason."}) do
+        for _, field in ipairs({"message", "reason", "error"}) do
+            local value = diagnostics[prefix .. field]
+            if detail == nil and (type(value) == "string" or type(value) == "number") then detail = tostring(value) end
+        end
+        local value = diagnostics[prefix .. "code"]
+        if code == nil and (type(value) == "string" or type(value) == "number") then code = tostring(value) end
+    end
+    if code and code ~= detail then
+        local label = L("Código ", "Code ") .. code
+        detail = detail and (detail .. " (" .. label .. ")") or label
+    end
+    if entry.transportOk == false then
+        local base = L("A chamada de invocação falhou.", "The summon call failed.")
+        return Hub.limitSummonDiagnosticText(detail and (base .. " " .. detail) or base, 500)
+    end
+    if detail then return Hub.limitSummonDiagnosticText(detail, 500) end
+    if entry.success == false then
+        return L("O jogo recusou a invocação sem informar o motivo.", "The game declined the summon and returned no reason.")
+    end
+    return L("A invocação retornou uma resposta inesperada.", "The summon returned an unexpected response.")
+end
+
+function Hub.writeSummonDiagnostics()
+    local writer = writefile
+    if type(writer) ~= "function" then
+        return false, L("Gravação local indisponível.", "Local file saving is unavailable.")
+    end
+    local history = Hub.summonDiagnosticsHistory
+    if not history or #history == 0 then
+        return false, L("Nenhuma tentativa de invocação registrada.", "No summon attempts have been recorded.")
+    end
+
+    local lines = {
+        "Cosmic Hub v7.8.4 summon diagnostics",
+        "Scope: up to six recent attempts, newest first. Includes summon context, sanitized diagnostics, and response types.",
+        "Results are counted. Unrecognized response keys are counted by value type in the first 32 sampled keys.",
+    }
+    for index = #history, math.max(1, #history - 5), -1 do
+        local entry = history[index]
+        table.insert(lines, "")
+        table.insert(lines, ("%s transportOk=%s responseType=%s success=%s resultsCount=%s shapeTruncated=%s"):format(
+            entry.timestamp, tostring(entry.transportOk), entry.responseType, tostring(entry.success),
+            tostring(entry.resultsCount), tostring(entry.shapeTruncated == true)
+        ))
+        for _, section in ipairs({"context", "shape", "diagnostics"}) do
+            local keys = {}
+            local fields = entry[section]
+            for key in pairs(fields) do table.insert(keys, key) end
+            table.sort(keys)
+            for _, key in ipairs(keys) do
+                table.insert(lines, section .. "." .. key .. "=" .. tostring(fields[key]))
+            end
+        end
+    end
+    local report = Hub.limitSummonDiagnosticText(table.concat(lines, "\n") .. "\n", 16000)
+    local sequence = (Hub.summonDiagnosticsReportSequence or 0) + 1
+    Hub.summonDiagnosticsReportSequence = sequence
+    local filename = ("cosmic_summons_failure_v7_8_4_%s_%.0f_%d.txt"):format(
+        os.date("!%Y%m%dT%H%M%SZ"), math.floor(os.clock() * 1000000), sequence
+    )
+    local ok, result = pcall(writer, filename, report)
+    if not ok or result == false then
+        return false, L("Não foi possível salvar o relatório local.", "Could not save the local diagnostics report.")
+    end
+    return true, filename
+end
+-- END v7.8.4 SUMMON DIAGNOSTICS
+-- v7.8.4 SUMMON DIAGNOSTICS GLUE
+Hub.describeSummonFailure=function(entry)
+    local ok,message=pcall(Hub.summonFailureSummary,entry)
+    if not ok or type(message)~="string" then message=L("A invocação retornou uma resposta inesperada.","The summon returned an unexpected response.") end
+    local saved,success,filename=pcall(Hub.writeSummonDiagnostics)
+    if saved and success==true and type(filename)=="string"then
+        message=message.."\n"..L("Relatório: ","Report: ")..filename
+    end
+    return message
+end
+-- END v7.8.4 SUMMON DIAGNOSTICS GLUE
 local function performBannerSummon(bannerEntry, exactCount, boosterMode, stillCurrent)
     if not bannerEntry or type(bannerEntry.Id) ~= "string" then
         return false, L("Selecione um mundo/banner válido.", "Select a valid world/banner.")
@@ -8866,7 +9208,15 @@ local function performBannerSummon(bannerEntry, exactCount, boosterMode, stillCu
     count, countReason = Hub.resolveSummonRequest(bannerEntry,exactCount)
     if not count then return nil, Hub.summonCountReasonText(countReason) end
     if not stillCurrent() then return nil end
+    local attemptStartedAt=os.clock()
+    local nativeAtDispatch=Hub.summonLastRequestState or{}
+    local diagnosticContext={bannerId=bannerId,requestedCount=count,boosterMode=boosterMode,boosterArg=boosterArg,
+        observedMax=nativeAtDispatch.maxCount,nativeSource=nativeAtDispatch.nativeSource,
+        delaySeconds=Config.SummonDelay,luckBoosters=liveStoreState.luckBoosters,superLuckBoosters=liveStoreState.superLuckBoosters}
     local ok, res = pcall(pullRemote.InvokeServer, pullRemote, bannerId, count, boosterArg)
+    diagnosticContext.elapsedSeconds=os.clock()-attemptStartedAt
+    local diagnosticOk,diagnosticEntry=pcall(Hub.recordSummonOutcome,diagnosticContext,ok,res)
+    if not diagnosticOk then diagnosticEntry=nil end
     if not stillCurrent() then return nil end
 
     if summonRuntimeState.skipCutsceneActive then
@@ -8876,14 +9226,14 @@ local function performBannerSummon(bannerEntry, exactCount, boosterMode, stillCu
     end
 
     if not ok then
-        return false, L("Erro ao invocar: ", "Summon error: ") .. tostring(res)
+        return false, Hub.describeSummonFailure(diagnosticEntry)
     end
 
     if type(res) == "table" and res.success ~= false and type(res.results) == "table" then
         return Hub.formatSummonResultSummary(res, bannerTitle, count)
     end
 
-    return false, L("Não foi possível invocar (verifique gemas ou espaço no inventário).", "Could not summon (check gems or inventory capacity).")
+    return false, Hub.describeSummonFailure(diagnosticEntry)
 end
 
 -- ============================================================================
@@ -9915,6 +10265,7 @@ end
 Hub.settingsActivationReady = function(id)
     if id == "AutoTower" then
         return not Hub.pendingSettingsControls.TowerKindSelect
+            and not Hub.pendingSettingsControls.TowerTargetPrioritySelect
             and not Hub.pendingSettingsControls.TowerAutoForfeit and not Hub.pendingSettingsControls.TowerForfeitFloor
             and Hub.getSelectedTowerKind and Hub.getSelectedTowerKind() ~= nil
     end
@@ -10914,6 +11265,13 @@ Hub.buildTowerTab = function()
         Default = 1,
     })
     localizeChoices(UI.TowerKindDropdown, Hub.towerKindChoices)
+    UI.TowerPriorityDropdown = addHubControl(Tabs.Tower, "AddDropdown", "TowerTargetPrioritySelect", {
+        Title = T("Selecionar o que Atacar (Prioridade na Torre)", "Select Target to Attack (Tower Priority)"),
+        Values = RAID_PRIORITY_CHOICES.EN,
+        Multi = false,
+        Default = 1,
+    })
+    localizeChoices(UI.TowerPriorityDropdown, RAID_PRIORITY_CHOICES)
     UI.TowerAutoForfeitToggle = addHubControl(Tabs.Tower, "AddToggle", "TowerAutoForfeit", {
         Title = T("Auto Desistir (Elemental)", "Auto Forfeit (Elemental)"),
         Default = false,
@@ -11423,7 +11781,7 @@ Hub.buildFarmCombatControls = function()
 
     UI.AutoAbilitiesToggle = addHubControl(Tabs.Main, "AddToggle", "AutoAbilities", {
         Title = T("Habilidades Automáticas", "Auto Abilities"),
-        Description = T("Usa as ultimates dos Champions em combate.", "Casts Champion ultimates in combat."),
+        Description = T("Controla habilidades automáticas em todos os modos, incluindo Farm, Raid e Tower.", "Controls automatic abilities in every mode, including Farm, Raid and Tower."),
         Default = false
     })
 
@@ -12933,6 +13291,35 @@ local function buildSummonsTab()
         bannerByTitle[b.Title] = b
     end
 
+    addHubSection(Tabs.Summons, T("Invocação Automática v7.8.4", "Auto Summon v7.8.4"))
+
+    -- Toggle Auto Invocar (INICIA DESATIVADA: Default = false!)
+    UI.AutoSummonToggle = addHubControl(Tabs.Summons, "AddToggle", "AutoSummonContinuousToggle", {
+        Title = T("Auto Invocar no Mundo Selecionado", "Auto Summon on Selected World"),
+        Description = T("Gira o banner sem parar, sem cutscene.", "Pulls the banner nonstop, no cutscene."),
+        Default = false,
+    })
+
+    local AUTO_SUMMON_QTY_CHOICES = { "Max unlocked (Auto)", "10x", "1x" }
+    local initialSummonLimit = Hub.readSummonState().maxCount
+    if initialSummonLimit and initialSummonLimit~=1 and initialSummonLimit~=10 then table.insert(AUTO_SUMMON_QTY_CHOICES,2,initialSummonLimit.."x") end
+    local autoSummonQty = "10x"
+
+    UI.AutoSummonAmountDropdown = addHubControl(Tabs.Summons, "AddDropdown", "AutoSummonAmountSelect", {
+        Title = T("Quantidade por Giro no Auto Invocar", "Pull Amount for Auto Summon"),
+        Values = AUTO_SUMMON_QTY_CHOICES,
+        Multi = false,
+        Default = "10x",
+    })
+
+    UI.AutoSummonAmountDropdown:OnChanged(function(val)
+        autoSummonQty = val
+    end)
+
+    UI.SummonCapacityParagraph=addHubControl(Tabs.Summons,"AddParagraph",{
+        Title=T("Limite de Invocação","Summon Limit"),Content="",
+    })
+
     local BOOSTER_CHOICES = {
         EN = { "None", "Auto Best Booster", "Luck Booster", "Super Luck Booster" },
         PT = { "Nenhum", "Auto Melhor Booster", "Luck Booster", "Super Luck Booster" },
@@ -12940,11 +13327,6 @@ local function buildSummonsTab()
     local BOOSTER_KEY_BY_INDEX = { "none", "auto", "luck_booster", "super_luck_booster" }
 
     addHubSection(Tabs.Summons, T("Invocação por Mundo (1x / 10x Instantâneo)", "World Summons (Instant 1x / 10x)"))
-
-    UI.summonResultParagraph = addHubControl(Tabs.Summons, "AddParagraph", {
-        Title = T("Champions Obtidos no Summon", "Summoned Champions Result"),
-        Content = T("Selecione o mundo abaixo e clique em Invocar 1x ou Invocar 10x (a cutscene é pulada automaticamente).", "Select a world below and click Summon 1x or Summon 10x (cutscene is automatically skipped)."),
-    })
 
     UI.SummonBannerDropdown = addHubControl(Tabs.Summons, "AddDropdown", "SummonWorldBannerSelect", {
         Title = T("Selecionar Mundo / Banner", "Select World / Banner"),
@@ -13061,25 +13443,7 @@ local function buildSummonsTab()
         Callback = function() summonOnce(10) end
     })
 
-    addHubSection(Tabs.Summons, T("Invocação Automática Contínua", "Continuous Auto Summon"))
-
-    local AUTO_SUMMON_QTY_CHOICES = { "Max unlocked (Auto)", "10x", "1x" }
-    local initialSummonLimit = Hub.readNativeSummons(true).maxCount
-    if initialSummonLimit and initialSummonLimit~=1 and initialSummonLimit~=10 then table.insert(AUTO_SUMMON_QTY_CHOICES,2,initialSummonLimit.."x") end
-    local autoSummonQty = "10x"
-
-    UI.AutoSummonAmountDropdown = addHubControl(Tabs.Summons, "AddDropdown", "AutoSummonAmountSelect", {
-        Title = T("Quantidade por Giro no Auto Invocar", "Pull Amount for Auto Summon"),
-        Values = AUTO_SUMMON_QTY_CHOICES,
-        Multi = false,
-        Default = "10x",
-    })
-
-    UI.AutoSummonAmountDropdown:OnChanged(function(val)
-        autoSummonQty = val
-    end)
-
-    -- v7.8.3 SUMMONS REFRESH
+    -- v7.8.4 SUMMONS REFRESH
     local refreshingSummons=false
     local function uiUpdate(operation,pendingMap)
         local previousUpdating,previousMap,previousRefreshing=Hub.summonUiUpdating,Hub.summonUiPendingMap,refreshingSummons
@@ -13124,15 +13488,20 @@ local function buildSummonsTab()
         if not Hub.sameControlValue(beforeIds,bannerIds())then Hub.actionEpoch.summon+=1 end
         return labels~=nil
     end
-    UI.SummonCapacityParagraph=addHubControl(Tabs.Summons,"AddParagraph",{
-        Title=T("Limite de Invocação","Summon Limit"),Content="",
+    addHubControl(Tabs.Summons,"AddButton",{
+        Title=T("Salvar Diagnóstico de Invocações","Save Summons Diagnostics"),
+        Callback=function()
+            local ok,saved,message=pcall(Hub.writeSummonDiagnostics)
+            Fluent:Notify({Title=L("Diagnóstico de Invocações","Summons Diagnostics"),
+                Content=ok and message or L("Não foi possível salvar o relatório local.","Could not save the local diagnostics report."),Duration=8})
+        end,
     })
     Hub.refreshSummonsUI=function(force)
         if not Runtime.alive or Hub.applyingPreferences or Hub.restoringAutomaticSettings then return end
         local now=os.clock()
         if not force and now-(Hub.summonUiRefreshedAt or-math.huge)<.5 then return end
         Hub.summonUiRefreshedAt=now
-        local native=Hub.readNativeSummons()
+        local native=Hub.readSummonState()
         local nextBanners=Hub.getBannerWorlds(native)
         local keep=bannerIds()
         local pending=Hub.pendingSettingsControls and Hub.pendingSettingsControls.SummonWorldBannerSelect
@@ -13166,7 +13535,8 @@ local function buildSummonsTab()
         if Hub.summonUiNeedsRetry or not Hub.sameControlValue(UI.AutoSummonAmountDropdown.Values,choices)then
             uiUpdate(function()UI.AutoSummonAmountDropdown:SetValues(choices,selected)end)
         end
-        setParagraphText(UI.SummonCapacityParagraph,native.maxCount and string.format(
+        setParagraphText(UI.SummonCapacityParagraph,native.maxCount and string.format(native.fromCache and
+            L("Último máximo verificado: %d. Abra Invocações para detectar novas liberações.","Last verified maximum: %d. Open Summons to detect new unlocks.")or
             L("Máximo liberado: %d. O modo Auto acompanha novas liberações.","Unlocked maximum: %d. Auto mode follows new unlocks."),native.maxCount)
             or Hub.summonCountReasonText(native.reason))
         if native.maxCount and selected and not Hub.resolveSummonCount(selected,native)then
@@ -13174,13 +13544,11 @@ local function buildSummonsTab()
         end
         Hub.summonUiNeedsRetry=nil
     end
-    -- END v7.8.3 SUMMONS REFRESH
+    -- END v7.8.4 SUMMONS REFRESH
 
-    -- Toggle Auto Invocar (INICIA DESATIVADA: Default = false!)
-    UI.AutoSummonToggle = addHubControl(Tabs.Summons, "AddToggle", "AutoSummonContinuousToggle", {
-        Title = T("Auto Invocar no Mundo Selecionado", "Auto Summon on Selected World"),
-        Description = T("Gira o banner sem parar, sem cutscene.", "Pulls the banner nonstop, no cutscene."),
-        Default = false,
+    UI.summonResultParagraph = addHubControl(Tabs.Summons, "AddParagraph", {
+        Title = T("Champions Obtidos no Summon", "Summoned Champions Result"),
+        Content = T("Selecione o mundo abaixo e clique em Invocar 1x ou Invocar 10x (a cutscene é pulada automaticamente).", "Select a world below and click Summon 1x or Summon 10x (cutscene is automatically skipped)."),
     })
 
     local autoSummonGen, autoSummonWasEnabled = 0, nil
@@ -17758,6 +18126,10 @@ startCombatLoop = function(mode)
                 if table.find(priorityMode, "Boss First (Adds if Immune)") then
                     skipImmune = true
                 end
+                targetFilter = nil
+            elseif mode == "tower" then
+                priorityMode = resolveEnglishChoiceList(UI.TowerPriorityDropdown, RAID_PRIORITY_CHOICES)
+                if #priorityMode == 0 then priorityMode = { "Nearest" } end
                 targetFilter = nil
             elseif mode == "raid" then
                 priorityMode = resolveEnglishChoiceList(UI.RaidPriorityDropdown, RAID_PRIORITY_CHOICES)
