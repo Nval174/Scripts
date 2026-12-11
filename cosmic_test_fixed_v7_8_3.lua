@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.6: Auto Farm Presents. Run the entire bundle.
+-- Cosmic Hub v7.8.7: Holiday raid results and portal routing. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_6_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_7_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -343,7 +343,7 @@ return Boot
 ]=]
 local hubSource = [=[
 local SessionRecovery = ...
--- COSMIC: maintained copy v7.8.6, 2026-12-11. Prior versions unchanged.
+-- COSMIC: maintained copy v7.8.7, 2026-12-11. Prior versions unchanged.
 -- Probe-verified native RaidRun bases/offers; confirmed joining and automatic catalog refresh.
 -- All persistent controls autosave and restore; saved automation toggles resume on rerun.
 -- Live unlock source: ClientRaidOfferService.Standing.opened_tier (probe confirmed).
@@ -4461,7 +4461,7 @@ Hub.raidResultHeader = function(value, source, property)
     if not plain then return nil end
     if source and property == "Text" and source.RichText ~= true and plain:find("[<>]") then return nil end
     local token = Hub.raidToken(Hub.raidCaptionBase(plain))
-    if token == "raidcleared" or token == "bossdefeated" or token == "victory" or token == "defeat" then return token end
+    if token == "raidcleared" or token == "raidcompleted" or token == "bossdefeated" or token == "victory" or token == "defeat" then return token end
     return nil
 end
 
@@ -12801,6 +12801,13 @@ end
 
 local function travelToLobbyAndEnterRaid(raidEntry)
     if type(raidEntry) ~= "table" then return false, L("Nenhuma Raid selecionada", "No Raid selected") end
+    local activity = raidEntry.ActivityId
+    local holiday = raidEntry.BaseId == "christmas" or raidEntry.RaidId == "christmas"
+        or (type(activity) == "string" and activity:match("^christmas/%d+$") ~= nil)
+    if holiday and not isInRaidInstance() and not isInStageInstance() then
+        return false, L("Use o portal da Raid Festiva em Champion City. Entre pelo portal para continuar.",
+            "Use the Holiday Raid portal in Champion City to enter this raid.")
+    end
     local capturedIntent = Hub.captureRaidJoinIntent(raidEntry)
     local function offered()
         return type(Hub.isRaidEntryOffered) ~= "function" or Hub.isRaidEntryOffered(raidEntry) == true
