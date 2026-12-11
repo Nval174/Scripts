@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.7: Holiday raid results and portal routing. Run the entire bundle.
+-- Cosmic Hub v7.8.12: use validated native period/used records for the observed incompatible allowance helper family. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_7_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_12_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -343,7 +343,7 @@ return Boot
 ]=]
 local hubSource = [=[
 local SessionRecovery = ...
--- COSMIC: maintained copy v7.8.7, 2026-12-11. Prior versions unchanged.
+-- COSMIC: maintained copy v7.8.12, 2026-12-11. Prior versions unchanged.
 -- Probe-verified native RaidRun bases/offers; confirmed joining and automatic catalog refresh.
 -- All persistent controls autosave and restore; saved automation toggles resume on rerun.
 -- Live unlock source: ClientRaidOfferService.Standing.opened_tier (probe confirmed).
@@ -5139,6 +5139,7 @@ end
 -- v7.6 NATIVE RAID ALLOWANCE
 do
     local cachedBinding
+    local diagnosticRevision = 0
 
     local function ownedChild(parent, name, current)
         if not parent or not current() then return nil end
@@ -5171,14 +5172,17 @@ do
         return nonnegativeNumber(value) and value % 1 == 0
     end
 
-    local function readAllowance(owner)
+    local function readAllowance(owner, diagnostic)
         local function current()
             return Runtime.alive and owner() and Runtime.alive
         end
         if not current() then return nil end
 
         local dataModule, fusionModule, raidModule = resolveModules(current)
-        if not dataModule or not fusionModule or not raidModule then return nil end
+        if not dataModule then diagnostic.stage = "Client/services/ClientDataService module" return nil end
+        if not fusionModule then diagnostic.stage = "Packages/Fusion module" return nil end
+        if not raidModule then diagnostic.stage = "Config/RaidRun module" return nil end
+        diagnostic.stage = "module class/ownership check"
         for _, module in ipairs({ dataModule, fusionModule, raidModule }) do
             if not current() or not module:IsA("ModuleScript") or not current() then return nil end
         end
@@ -5195,10 +5199,13 @@ do
         local binding = cachedBinding
         if not matches(binding) then
             -- Native services initialize themselves. The module exports here are only read.
+            diagnostic.stage = "ClientDataService export"
             local service = require(dataModule)
             if not current() or type(service) ~= "table" or not modulesCurrent() then return nil end
+            diagnostic.stage = "Fusion export"
             local fusion = require(fusionModule)
             if not current() or type(fusion) ~= "table" or not modulesCurrent() then return nil end
+            diagnostic.stage = "RaidRun export"
             local raid = require(raidModule)
             if not current() or type(raid) ~= "table" or not modulesCurrent() then return nil end
             -- Another current reader may have bound these same modules while require yielded.
@@ -5223,6 +5230,7 @@ do
             if bindingCurrent() and nonnegativeNumber(now) then return now end
         end
 
+        diagnostic.stage = "Fusion.peek / RaidRun allowance API"
         local peek = ownedProperty(binding.fusion, "peek", current)
         local allowanceLeft = ownedProperty(binding.raid, "allowanceLeft", current)
         local allowanceRefillIn = ownedProperty(binding.raid, "allowanceRefillIn", current)
@@ -5231,12 +5239,22 @@ do
         if type(peek) ~= "function" or type(allowanceLeft) ~= "function" or type(allowanceRefillIn) ~= "function"
             or not whole(maximum) or maximum == 0 or not whole(periodSeconds) or periodSeconds == 0 then return nil end
 
+        -- The live report identifies a 3/2-argument helper family; its argument order is unverified.
+        -- Use the supplied period/used policy for that validated native record, not guessed calls.
+        local function parameterCount(fn)
+            local ok, count, variadic = pcall(function() return debug.info(fn, "a") end)
+            if ok and type(count) == "number" and variadic == false then return count end
+        end
+        local periodRecordReader = parameterCount(allowanceLeft) == 3 and parameterCount(allowanceRefillIn) == 2
+        diagnostic.stage = "ClientDataService.Fusion.RaidAllowance state"
         local state, states = readState()
         if type(state) ~= "table" or not bindingCurrent() then return nil end
+        diagnostic.stage = "Fusion allowance value"
         local record = peek(state)
         if not bindingCurrent() then return nil end
 
         -- A present Fusion state can legitimately contain nil before the first win.
+        diagnostic.stage = "allowance record period/used"
         local recordPeriod, recordUsed
         if record ~= nil then
             if type(record) ~= "table" or rawequal(record, state) then return nil end
@@ -5244,17 +5262,41 @@ do
             if not whole(recordPeriod) or not whole(recordUsed) then return nil end
         end
 
+        diagnostic.stage = "server time"
         local serverNow = readServerTime()
         if not serverNow then return nil end
         local period = serverNow // periodSeconds
-        local remaining = allowanceLeft(record, serverNow)
+        diagnostic.stage = "RaidRun.allowanceLeft result"
+        local remaining
+        if periodRecordReader then
+            local used = recordPeriod == period and recordUsed or 0
+            remaining = math.max(0, maximum - used)
+        else
+            remaining = allowanceLeft(record, serverNow)
+        end
         if not bindingCurrent() or not whole(remaining) or remaining > maximum then return nil end
-        local refillIn = allowanceRefillIn(serverNow)
+        diagnostic.stage = "RaidRun.allowanceRefillIn result"
+        local refillOk, refillIn
+        if periodRecordReader then
+            refillOk, refillIn = true, (period + 1) * periodSeconds - serverNow
+        else
+            refillOk, refillIn = pcall(allowanceRefillIn, serverNow)
+        end
+        diagnostic.stage = "refill countdown ownership/validation"
+        if not bindingCurrent() then return nil end
+        local refillSource = periodRecordReader and "validated period clock" or "native helper"
+        if not refillOk then
+            -- Supplied RaidRun source: (now // periodSeconds + 1) * periodSeconds - now.
+            -- Only the countdown uses this fallback; remaining still comes from allowanceLeft.
+            refillIn = (period + 1) * periodSeconds - serverNow
+            refillSource = "validated period clock"
+        end
         if not bindingCurrent() or type(refillIn) ~= "number"
             or not (refillIn > 0 and refillIn <= periodSeconds) then return nil end
         local refillAt = serverNow + refillIn
         if not (refillAt > serverNow and refillAt < math.huge) then return nil end
 
+        diagnostic.stage = "stable allowance snapshot"
         local function stateCurrent()
             local liveState, liveStates = readState()
             return rawequal(state, liveState) and rawequal(states, liveStates) and bindingCurrent()
@@ -5269,12 +5311,20 @@ do
         if liveRecord and (rawget(liveRecord, "period") ~= recordPeriod or rawget(liveRecord, "used") ~= recordUsed) then return nil end
         return { remaining = remaining, max = maximum, refillAt = refillAt, serverNow = latestServerNow,
             period = period, periodSeconds = periodSeconds,
-            recordUsed = recordUsed, recordPeriod = recordPeriod, binding = binding }
+            recordUsed = recordUsed, recordPeriod = recordPeriod, binding = binding, refillSource = refillSource,
+            countSource = periodRecordReader and "validated period record" or "native helper" }
     end
 
     Hub.readRaidAllowance = function(owner)
         if type(owner) ~= "function" then return nil end
-        local ok, snapshot = pcall(readAllowance, owner)
+        diagnosticRevision += 1
+        local revision = diagnosticRevision
+        local diagnostic = { stage = "read ownership" }
+        local ok, snapshot = pcall(readAllowance, owner, diagnostic)
+        if Runtime.alive and diagnosticRevision == revision then
+            Runtime.raidAllowanceDiagnostic = ok and snapshot and "ready"
+                or ((ok and "Waiting at " or "Reader error at ") .. diagnostic.stage)
+        end
         if ok then return snapshot end
         return nil
     end
@@ -12804,7 +12854,9 @@ local function travelToLobbyAndEnterRaid(raidEntry)
     local activity = raidEntry.ActivityId
     local holiday = raidEntry.BaseId == "christmas" or raidEntry.RaidId == "christmas"
         or (type(activity) == "string" and activity:match("^christmas/%d+$") ~= nil)
-    if holiday and not isInRaidInstance() and not isInStageInstance() then
+    local sharedRaidLobby = raidRuntimeState.inLobby == true
+        and raidRuntimeState.lobbyGamemodeId == "raid" and raidRuntimeState.lobbyState ~= "closed"
+    if holiday and not sharedRaidLobby and not isInRaidInstance() and not isInStageInstance() then
         return false, L("Use o portal da Raid Festiva em Champion City. Entre pelo portal para continuar.",
             "Use the Holiday Raid portal in Champion City to enter this raid.")
     end
@@ -13002,14 +13054,19 @@ local function buildRaidTab()
     end
     local function applySelection(definition, rawTier, manual, notify)
         if not definition then return end
-        state.selectionRevision += 1
+        state.selectionRequestRevision = (state.selectionRequestRevision or 0) + 1
+        local requestRevision = state.selectionRequestRevision
+        if manual then state.selectionRevision += 1 end
         local revision = state.selectionRevision
         if manual then
             state.intentRevision += 1
             state.pendingSavedTier, state.pendingSavedRaid = nil, nil
         end
+        local intent = state.intentRevision
         local function current()
             return Runtime.alive and Hub.raidTierState == state and state.selectionRevision == revision
+                and state.intentRevision == intent
+                and state.selectionRequestRevision == requestRevision
         end
         local requested = Hub.raidTierNumber(rawTier) or state.tier or 1
         local cap, _, known = Hub.getMaxUnlockedRaidTier(definition)
@@ -13022,12 +13079,25 @@ local function buildRaidTab()
         local entry = Hub.makeRaidEntry(definition, tier)
         if not current() then return end
         local refreshedCap = Hub.getMaxUnlockedRaidTier(definition)
+        if not current() then return end
         if tier > refreshedCap then
             tier = refreshedCap
             entry = Hub.makeRaidEntry(definition, tier)
             if not current() or tier > Hub.getMaxUnlockedRaidTier(definition) then return end
         end
-        local changed = state.definition ~= definition or state.tier ~= tier
+        local entryChanged = selectedRaidEntry == nil
+        if selectedRaidEntry then
+            for _, field in ipairs({ "RaidId", "BaseId", "Tier", "ActivityId", "WildcardId",
+                "OfferRequired", "CatalogRevision", "Source" }) do
+                if selectedRaidEntry[field] ~= entry[field] then entryChanged = true; break end
+            end
+        end
+        local changed = state.definition ~= definition or state.tier ~= tier or entryChanged
+        if not manual and not changed then
+            updateTierInfo()
+            return
+        end
+        if not manual then state.selectionRevision += 1 end
         state.definition, state.tier = definition, tier
         selectedRaidEntry = entry
         if UI.RaidTierInput and tostring(UI.RaidTierInput.Value) ~= tostring(tier) then
@@ -17463,7 +17533,12 @@ Hub.renderRaidDowntimeStatus = function(snapshot, phase)
         local seconds = math.max(0, math.ceil(snapshot.refillAt - snapshot.serverNow))
         text = string.format(L("Vitórias usadas: %d/%d | Restam: %d | Reposição: %d:%02d", "Wins used: %d/%d | Left: %d | Refill: %d:%02d"),
             snapshot.max - snapshot.remaining, snapshot.max, snapshot.remaining, seconds // 60, seconds % 60)
-    else text = L("Aguardando dados da cota da Raid...", "Waiting for Raid allowance data...") end
+    else
+        text = L("Aguardando dados da cota da Raid...", "Waiting for Raid allowance data...")
+        if type(Runtime.raidAllowanceDiagnostic) == "string" and Runtime.raidAllowanceDiagnostic ~= "ready" then
+            text ..= "\n" .. Runtime.raidAllowanceDiagnostic
+        end
+    end
     if phase then text ..= "\n" .. phase end
     setParagraphText(UI.RaidAllowanceStatusParagraph, text)
 end
@@ -17634,7 +17709,29 @@ Hub.runRaidDowntimeTick = function(generation)
     if not snapshot then
         if flow and flow.attackEnabled then Hub.setRaidDowntimeAttack(flow, false, base) end
         Hub.renderRaidDowntimeStatus(nil)
-        if getCurrentGamemodeId() == "raid" and not Hub.raidResultAuthority(Hub.inspectRaidUi(), "raid", generation) then return false, false end
+        if getCurrentGamemodeId() == "raid" then
+            local proof = Hub.inspectRaidUi()
+            local authority = Hub.raidResultAuthority(proof, "raid", generation)
+            if not authority then return false, false end
+            -- Allowance controls the next entry. Confirmed current rewards can finish independently.
+            local epoch, worldEpoch = raidRuntimeState.resultEpoch or 0, Hub.worldCacheEpoch or 0
+            local function rewardOwner()
+                return base() and not raidRuntimeState.transitioning and getCurrentGamemodeId() == "raid"
+                    and (raidRuntimeState.resultEpoch or 0) == epoch and (Hub.worldCacheEpoch or 0) == worldEpoch
+                    and Hub.raidResultAuthority(proof, "raid", generation) == authority
+                    and Hub.raidResultAuthority(Hub.inspectRaidUi(), "raid", generation) == authority
+            end
+            if rewardOwner() and Hub.finishCombatChests("raid", "raid", generation) and rewardOwner() then
+                Hub.tickRewardContinue(rewardOwner)
+            end
+        elseif UI.raidStatusParagraph then
+            local message = L("Aguardando cota da Raid; intervalo segurando a entrada.",
+                "Waiting for Raid allowance data; Raid Downtime is holding entry.")
+            if type(Runtime.raidAllowanceDiagnostic) == "string" and Runtime.raidAllowanceDiagnostic ~= "ready" then
+                message ..= "\n" .. Runtime.raidAllowanceDiagnostic
+            end
+            setParagraphText(UI.raidStatusParagraph, message)
+        end
         return true, flow ~= nil
     end
     local gm = getCurrentGamemodeId()
