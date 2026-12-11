@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.5: Auto Abilities master toggle and Tower target priority. Run the entire bundle.
+-- Cosmic Hub v7.8.6: Auto Farm Presents. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_5_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_6_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -343,7 +343,7 @@ return Boot
 ]=]
 local hubSource = [=[
 local SessionRecovery = ...
--- COSMIC: maintained copy v7.8.5, 2026-12-09. Prior versions unchanged.
+-- COSMIC: maintained copy v7.8.6, 2026-12-11. Prior versions unchanged.
 -- Probe-verified native RaidRun bases/offers; confirmed joining and automatic catalog refresh.
 -- All persistent controls autosave and restore; saved automation toggles resume on rerun.
 -- Live unlock source: ClientRaidOfferService.Standing.opened_tier (probe confirmed).
@@ -7696,7 +7696,7 @@ local function matchesEnemyTarget(displayName, targetFilter)
     return displayName == targetFilter
 end
 
-local function findNextEnemy(targetNameOrNil, priorityMode, skipImmune, skipShielded, preferredPackId)
+local function findNextEnemy(targetNameOrNil, priorityMode, skipImmune, skipShielded, preferredPackId, exactMappedName)
     if not hasEcsReady() or targetNameOrNil == false then
         return nil
     end
@@ -7712,11 +7712,13 @@ local function findNextEnemy(targetNameOrNil, priorityMode, skipImmune, skipShie
 
     for ent, team, displayName, pos in iter do
         local nameMatches = matchesEnemyTarget(displayName, targetNameOrNil)
+            and (exactMappedName == nil or displayName == exactMappedName)
         if teamIsEnemy(team) and nameMatches and isFiniteVector3(pos) and isEcsEnemyAliveInCurrentWorld(ent) then
             local isTargetable = (Components.Targetable == nil) or ecsHas(ent, Components.Targetable)
             if skipImmune and isEcsEnemyImmune(ent) then continue end
             local shielded = skipShielded and Hub.isEcsEnemyShieldedOrCountering(ent) or false
             local packSid = resolvePackServerId(ent)
+            if exactMappedName and not packSid then continue end
 
             local rank = isTargetable and 1 or 2
             if shielded then rank += 2 end
@@ -7748,6 +7750,24 @@ local function findNextEnemy(targetNameOrNil, priorityMode, skipImmune, skipShie
     end
 
     return best and best.ent or nil
+end
+
+local CHRISTMAS_GIFT_NAME = "Christmas Gift"
+
+Hub.farmPresentsEnabled = function()
+    return UI.AutoFarmToggle and UI.AutoFarmToggle.Value == true
+        and UI.AutoFarmPresentsToggle and UI.AutoFarmPresentsToggle.Value == true
+        and getCurrentGamemodeId() == "overworld"
+end
+
+Hub.findFarmPresent = function(skipImmune, skipShielded)
+    if not Hub.farmPresentsEnabled() then return nil end
+    return findNextEnemy(nil, { "Nearest" }, skipImmune, skipShielded, nil, CHRISTMAS_GIFT_NAME)
+end
+
+Hub.isFarmPresentCurrent = function(target)
+    return Hub.farmPresentsEnabled() and isEcsEnemyAliveInCurrentWorld(target)
+        and getEcsEnemyName(target) == CHRISTMAS_GIFT_NAME
 end
 
 -- v7.7 FARM CATALOG
@@ -11230,6 +11250,12 @@ Hub.buildFarmTab = function()
         Default = false
     })
 
+    UI.AutoFarmPresentsToggle = addHubControl(Tabs.Main, "AddToggle", "AutoFarmPresents", {
+        Title = T("Farm Automático de Presentes", "Auto Farm Presents"),
+        Description = T("Com Auto Farm ligado, prioriza presentes no mundo atual.",
+            "While Auto Farm is on, prioritize gifts in the current world."),
+        Default = false,
+    })
     UI.AutoFarmToggle = addHubControl(Tabs.Main, "AddToggle", "Auto Click", {
         Title = T("Auto Farm", "Auto Farm"),
         Description = T("Ataca os inimigos selecionados automaticamente.", "Attacks selected enemies automatically."),
@@ -17804,6 +17830,7 @@ startCombatLoop = function(mode)
         end
 
         local currentTarget = nil
+        local farmPresentTarget
         local lastEngagedPackId = nil
         local lastEngageAt = 0
         local lastEngageAttemptAt = -math.huge
@@ -17831,6 +17858,7 @@ startCombatLoop = function(mode)
         local function ownsCombatAction()
             return ownsCombatMovement() and (not Hub.farmBossMovementAllowed or Hub.farmBossMovementAllowed(mode, myGen))
                 and (not Hub.safeFarmAllowsAction or Hub.safeFarmAllowsAction("engage", mode, myGen))
+                and (not farmPresentTarget or Hub.isFarmPresentCurrent(farmPresentTarget))
         end
 
         while isCurrentHubSessionAlive() and CombatState.activeMode == mode and CombatState.generation == myGen do
@@ -18139,7 +18167,15 @@ startCombatLoop = function(mode)
                 targetFilter = nil
             end
 
-            if targetFilter == false and not (mode == "farm" and Hub.hasFarmTargetOverride and Hub.hasFarmTargetOverride(myGen)) then
+            farmPresentTarget = nil
+            if mode == "farm" and UI.AutoFarmPresentsToggle and UI.AutoFarmPresentsToggle.Value == true
+                and not Hub.bossFarmExcursion then
+                local gift = Hub.findFarmPresent(skipImmune, skipShielded)
+                if gift and Hub.isFarmPresentCurrent(gift) then farmPresentTarget = gift end
+            end
+            if farmPresentTarget then
+                currentTarget = farmPresentTarget
+            elseif targetFilter == false and not (mode == "farm" and Hub.hasFarmTargetOverride and Hub.hasFarmTargetOverride(myGen)) then
                 currentTarget = nil
             else
                 -- Reavalia a prioridade a cada tick para garantir que troque imediatamente para Lacaios/Boss/Menor HP/Brilhante!
@@ -18221,6 +18257,7 @@ startCombatLoop = function(mode)
                         local sent, ownedDispatch = pcall(function()
                             local fire = engageRemote.FireServer
                             if not ownsCombatAction() then return false end
+                            if farmPresentTarget and (resolvePackServerId(farmPresentTarget) ~= packServerId or not ownsCombatAction()) then return false end
                             fire(engageRemote, packServerId)
                             return true
                         end)
@@ -18260,7 +18297,9 @@ startCombatLoop = function(mode)
                 if not hasEcsReady() then
                     noTargetMsg = L("Detecção ECS indisponível — use 'Diagnóstico do Farm'.", "ECS detection unavailable — use 'Farm Diagnostics'.")
                 elseif mode == "farm" then
-                    if not Hub.hasSelectedEnemies() then
+                    if not Hub.hasSelectedEnemies() and Hub.farmPresentsEnabled and Hub.farmPresentsEnabled() then
+                        noTargetMsg = L("Aguardando presentes no mundo atual...", "Waiting for gifts in the current world...")
+                    elseif not Hub.hasSelectedEnemies() then
                         noTargetMsg = L("Nenhum inimigo selecionado. Selecione no dropdown acima para iniciar o farm.", "No enemies selected. Select enemies in the dropdown above to start farming.")
                     else
                         noTargetMsg = L("Aguardando spawn dos inimigos selecionados no mapa...", "Waiting for selected enemies to spawn in map...")
