@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.12: use validated native period/used records for the observed incompatible allowance helper family. Run the entire bundle.
+-- Cosmic Hub v7.8.13: native Raid Farming/Drop team switching (ClientDataService.Fusion + Network.SwitchTeam) + validated period/used allowance policy. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_12_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_13_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -343,7 +343,7 @@ return Boot
 ]=]
 local hubSource = [=[
 local SessionRecovery = ...
--- COSMIC: maintained copy v7.8.12, 2026-12-11. Prior versions unchanged.
+-- COSMIC: maintained copy v7.8.13, 2026-12-12. Prior versions unchanged.
 -- Probe-verified native RaidRun bases/offers; confirmed joining and automatic catalog refresh.
 -- All persistent controls autosave and restore; saved automation toggles resume on rerun.
 -- Live unlock source: ClientRaidOfferService.Standing.opened_tier (probe confirmed).
@@ -978,6 +978,7 @@ end
 -- Arrival can occur before Suite exists. Keep this reset available from startup.
 Hub.clearWorldCaches = function()
     Hub.worldCacheEpoch = (Hub.worldCacheEpoch or 0) + 1
+    if Hub.invalidateRaidTeamWork then Hub.invalidateRaidTeamWork("world_changed") end
     if Hub.clearChampionCaches then Hub.clearChampionCaches() end
     if Hub.Suite then
         table.clear(Hub.Suite.chestCooldown)
@@ -1152,6 +1153,9 @@ local Config = {
         PlayerArrivalPresented = "PlayerArrival_Presented",
         ChallengeBoss = "ChallengeBoss",
         OpenChest = "OpenChest",
+        SwitchTeam = "SwitchTeam",
+        EntityTookDamage = "Entity_TookDamage",
+        EntityCombatFeedback = "Entity_CombatFeedback",
     },
 
     SuiteIntervals = {
@@ -3698,6 +3702,8 @@ local liveStoreState = {
     onInventoryUpdated = nil,
     raidProgress = {},
     onRaidProgressUpdated = nil,
+    activeTeam = nil,
+    savedTeams = {},
 }
 
 -- v7.2 RAID TIER HELPERS
@@ -4287,6 +4293,8 @@ Hub.processPlayerStorePayload = function(arg1, arg2)
             inventoryChanged = true
             Hub.setEquippedChampions(data.EquippedChampions)
         end
+        if type(data.ActiveTeam) == "number" then liveStoreState.activeTeam = data.ActiveTeam end
+        if type(data.SavedTeams) == "table" then liveStoreState.savedTeams = table.clone(data.SavedTeams) end
         if type(data.UnlockedBanners) == "table" then liveStoreState.unlockedBanners = data.UnlockedBanners end
         if type(data.Repaired) == "table" then liveStoreState.repaired = data.Repaired end
         if type(data.ClearedBosses) == "table" then liveStoreState.clearedBosses = data.ClearedBosses end
@@ -4341,6 +4349,14 @@ Hub.processPlayerStorePayload = function(arg1, arg2)
             elseif p == "EquippedChampions" and type(v) == "table" then
                 inventoryChanged = true
                 Hub.setEquippedChampions(v)
+            elseif p == "ActiveTeam" and type(v) == "number" then
+                liveStoreState.activeTeam = v
+            elseif p == "SavedTeams" and type(v) == "table" then
+                liveStoreState.savedTeams = table.clone(v)
+            elseif p:match("^SavedTeams/[1-5]$") then
+                local slotKey = p:match("^SavedTeams/([1-5])$")
+                liveStoreState.savedTeams = liveStoreState.savedTeams or {}
+                liveStoreState.savedTeams[slotKey] = type(v) == "table" and table.clone(v) or nil
             elseif p == "PinnedQuests" and type(v) == "table" then
                 questChanged = true
                 liveStoreState.pinnedQuests = v
@@ -4832,6 +4848,13 @@ Hub.joinRaidParty = function(entry, owner)
         return finish(false, "unresolved", L("ID da Raid não confirmado; use o menu nativo.", "Raid ID unconfirmed; use the native menu."))
     end
     if not permitted() then return interrupted() end
+    if Hub.gateRaidFarmingTeam then
+        local teamOk, teamCode, teamMsg = Hub.gateRaidFarmingTeam("raid_entry")
+        if not permitted() then return interrupted() end
+        if not teamOk then
+            return finish(false, "farming_team_" .. tostring(teamCode), teamMsg or L("Aguardando confirmação do Time de Farm antes de entrar na Raid.", "Waiting for Farming Team confirmation before entering Raid."))
+        end
+    end
     local function confirmed() return permitted() and Hub.isConfirmedRaidParty(baseId, tier, wildcardId) end
     if not confirmed() then
         local revision, closedRevision = raidRuntimeState.lobbyRevision or 0, raidRuntimeState.lobbyClosedRevision or 0
@@ -6356,6 +6379,7 @@ end
 
 
 Hub.clearRaidResultState = function()
+    if Hub.invalidateRaidTeamWork then Hub.invalidateRaidTeamWork("result_cleared") end
     Hub.raidResultObservation = Hub.raidProgressSnapshot()
     raidRuntimeState.resultEvidence = nil
     raidRuntimeState.resultAwaitingCombat = true
@@ -6415,6 +6439,7 @@ local function sendMatchResultsReplay(stillCurrent)
         return ownerCurrent() and (not Hub.raidDowntimeBlocksRaid or not Hub.raidDowntimeBlocksRaid())
             and Hub.rewardContinueClear(ownerCurrent, rewardToken) and ownerCurrent()
             and (not Hub.raidChestDepartureCurrent or Hub.raidChestDepartureCurrent(CombatState.activeMode, CombatState.generation))
+            and (not Hub.isLiveRaidContext or not Hub.isLiveRaidContext() or not Hub.isRaidFarmingTeamConfirmedForAction or Hub.isRaidFarmingTeamConfirmedForAction())
     end
     if not current() then return false end
     local now = os.clock()
@@ -6860,8 +6885,18 @@ Hub.tickRaidReplay = function()
     if not isMatchResultsGuiOpen() then return false end
     local mode, generation = CombatState.activeMode, CombatState.generation
     if mode == "boss" or isInStageInstance() then return false end
-    if not Hub.tickRewardContinue(Hub.captureRewardAutoOwner()) then return false end
     if not Hub.finishCombatChests("raid", mode, generation) then return false end
+    if not Hub.tickRewardContinue(Hub.captureRewardAutoOwner()) then return false end
+    if Hub.combatChestPhase and Hub.combatChestPhase.kind == "raid" and Hub.combatChestPhase.ready then
+        Hub.combatChestPhase.rewardsConfirmed = true
+    end
+    if Hub.gateRaidFarmingTeam then
+        local farmOk, _, farmMsg = Hub.gateRaidFarmingTeam("retry")
+        if not farmOk then
+            if farmMsg then setParagraphText(UI.raidStatusParagraph, farmMsg) end
+            return false
+        end
+    end
     local proof = Hub.inspectRaidUi()
     local presentation = Hub.raidResultAuthority(proof, mode, generation)
     if not presentation then return false end
@@ -6918,6 +6953,7 @@ end
 -- v7.3 LOBBY CONTINUATION
 Hub.invalidateCombatPreferences = function()
     CombatState.generation += 1
+    if Hub.invalidateRaidTeamWork then Hub.invalidateRaidTeamWork("preferences_changed") end
     CombatState.intentionalStop = false
     for _, action in ipairs({ "raid", "chest" }) do
         if Hub.actionEpoch then Hub.actionEpoch[action] = (Hub.actionEpoch[action] or 0) + 1 end
@@ -7017,6 +7053,7 @@ Hub.sendMatchResultsLeave = function(stillCurrent)
     local function current()
         return ownerCurrent() and Hub.rewardContinueClear(ownerCurrent, rewardToken) and ownerCurrent()
             and (not Hub.raidChestDepartureCurrent or Hub.raidChestDepartureCurrent(CombatState.activeMode, CombatState.generation))
+            and (not Hub.isLiveRaidContext or not Hub.isLiveRaidContext() or not Hub.isRaidFarmingTeamConfirmedForAction or Hub.isRaidFarmingTeamConfirmedForAction())
     end
     local wantResume = Hub.wantsRaidLobbyLoop() and CombatState.activeMode == "raid" and Hub.isLiveRaidContext()
     -- A busy writer cannot accept a departure grant. Let the result driver retry
@@ -7102,6 +7139,14 @@ Hub.bindNetworkListeners = function()
 
     connectIncoming(Config.Remotes.PlayerStoreLiveData, function(arg1, arg2)
         Hub.processPlayerStorePayload(arg1, arg2)
+    end)
+
+    connectIncoming(Config.Remotes.EntityTookDamage, function(victimId, _, _, attackerId)
+        if Hub.observeRaidCombatEvent then Hub.observeRaidCombatEvent(victimId, attackerId) end
+    end)
+
+    connectIncoming(Config.Remotes.EntityCombatFeedback, function(entityId)
+        if Hub.observeRaidCombatEvent then Hub.observeRaidCombatEvent(entityId, nil) end
     end)
 
     connectIncoming(Config.Remotes.LobbyStateUpdated, function(payload)
@@ -7228,6 +7273,7 @@ Hub.bindNetworkListeners = function()
     end)
 
     connectIncoming(Config.Remotes.TeleportTransitionBegin, function(transitionId)
+        if Hub.invalidateRaidTeamWork then Hub.invalidateRaidTeamWork("teleport_begin") end
         if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition() end
         if Hub.sessionRecovery then Hub.sessionRecovery:beginTransition(transitionId) end
         Hub.resetTowerRun()
@@ -8743,6 +8789,345 @@ Hub.isAnyChampionInCombat = function()
     return false
 end
 
+-- v7.8.13 NATIVE RAID TEAM SWITCHING
+-- Verified via live Wave wire dumps (2026-12-12):
+--   State: ReplicatedStorage.Client.services.ClientDataService.Fusion (ActiveTeam, SavedTeams, EquippedChampions) via Packages.Fusion.peek
+--   Action: ReplicatedStorage.Network.SwitchTeam:FireServer(slot) where slot is integer 1..5
+--   SavedTeams uses string keys "1".."5"; active slot's live lineup resides in EquippedChampions.
+do
+    local OUT_OF_COMBAT_REQUIRED = 3.0
+    local ACK_TIMEOUT_SECONDS = 5.0
+    local RETRY_COOLDOWN_SECONDS = 2.0
+    local cachedBinding
+
+    Hub.raidTeamState = {
+        configVersion = 1,
+        lastCombatAt = os.clock(),
+        pending = nil,
+        lastStatus = nil,
+        lastRetreatAt = 0,
+        lastTimeoutAt = 0,
+        holdAttackUntil = 0,
+    }
+
+    Hub.parseRaidTeamSlot = function(value)
+        if type(value) == "number" and value >= 1 and value <= 5 and value % 1 == 0 then
+            return value
+        end
+        if type(value) == "string" then
+            local n = tonumber(value:match("^%s*(%d)%s*$"))
+            if n and n >= 1 and n <= 5 then return n end
+        end
+        return nil
+    end
+
+    Hub.getConfiguredRaidTeams = function()
+        local farming = Hub.parseRaidTeamSlot(UI.RaidFarmingTeamDropdown and UI.RaidFarmingTeamDropdown.Value)
+        local drop = Hub.parseRaidTeamSlot(UI.RaidDropTeamDropdown and UI.RaidDropTeamDropdown.Value)
+        return farming, drop
+    end
+
+    Hub.raidDropTeamRequired = function()
+        local _, dropSlot = Hub.getConfiguredRaidTeams()
+        return dropSlot ~= nil
+    end
+
+    Hub.raidFarmingTeamRequired = function()
+        local farmingSlot = Hub.getConfiguredRaidTeams()
+        return farmingSlot ~= nil
+    end
+
+    Hub.setRaidTeamStatus = function(text)
+        Hub.raidTeamState.lastStatus = text
+        if UI.RaidTeamStatusParagraph then
+            setParagraphText(UI.RaidTeamStatusParagraph, text)
+        end
+    end
+
+    Hub.invalidateRaidTeamWork = function(reason)
+        local st = Hub.raidTeamState
+        st.pending = nil
+        st.holdAttackUntil = 0
+        if reason then st.lastStatus = reason end
+    end
+
+    Hub.markRaidCombatActivity = function()
+        local st = Hub.raidTeamState
+        st.lastCombatAt = os.clock()
+        if st.pending then
+            st.pending = nil
+            Hub.setRaidTeamStatus(L("Combate retomado; reiniciando espera de 3.0s.", "Combat resumed; resetting 3.0s wait."))
+        end
+    end
+
+    Hub.observeRaidCombatEvent = function(entityA, entityB)
+        if isInRaidInstance() or (Hub.isLiveRaidContext and Hub.isLiveRaidContext()) then
+            Hub.markRaidCombatActivity()
+            return
+        end
+        if entityA == nil and entityB == nil then return end
+        for _, ch in ipairs(getOwnedChampions()) do
+            local sid = getServerEntityId(ch.ent)
+            if sid ~= nil and (sid == entityA or sid == entityB) then
+                Hub.markRaidCombatActivity()
+                return
+            end
+        end
+    end
+
+    Hub.raidTeamWantsHoldAttack = function()
+        local st = Hub.raidTeamState
+        return st.pending ~= nil or (st.holdAttackUntil or 0) > os.clock()
+    end
+
+    Hub.readNativeTeamSnapshot = function()
+        local client = ReplicatedStorage:FindFirstChild("Client")
+        local services = client and client:FindFirstChild("services")
+        local dataMod = services and services:FindFirstChild("ClientDataService")
+        local packages = ReplicatedStorage:FindFirstChild("Packages")
+        local fusionMod = packages and packages:FindFirstChild("Fusion")
+
+        if dataMod and dataMod:IsA("ModuleScript") and fusionMod and fusionMod:IsA("ModuleScript") then
+            if not cachedBinding or cachedBinding.dataMod ~= dataMod or cachedBinding.fusionMod ~= fusionMod then
+                local okD, service = pcall(require, dataMod)
+                local okF, fusion = pcall(require, fusionMod)
+                if okD and type(service) == "table" and okF and type(fusion) == "table"
+                    and type(fusion.peek) == "function" then
+                    cachedBinding = { dataMod = dataMod, fusionMod = fusionMod, service = service, peek = fusion.peek }
+                end
+            end
+            if cachedBinding and cachedBinding.dataMod == dataMod and cachedBinding.fusionMod == fusionMod
+                and type(cachedBinding.service.Fusion) == "table" then
+                local states = cachedBinding.service.Fusion
+                if type(states.ActiveTeam) == "table" and type(states.EquippedChampions) == "table" then
+                    local okA, active = pcall(cachedBinding.peek, states.ActiveTeam)
+                    local okS, saved = true, nil
+                    if type(states.SavedTeams) == "table" then
+                        okS, saved = pcall(cachedBinding.peek, states.SavedTeams)
+                    end
+                    local okE, equipped = pcall(cachedBinding.peek, states.EquippedChampions)
+                    if okA and type(active) == "number" and okE and type(equipped) == "table" then
+                        return {
+                            available = true,
+                            activeTeam = active,
+                            savedTeams = (okS and type(saved) == "table") and saved or {},
+                            equipped = equipped,
+                            source = "ClientDataService.Fusion",
+                        }
+                    end
+                end
+            end
+        end
+
+        if type(liveStoreState.activeTeam) == "number" then
+            return {
+                available = true,
+                activeTeam = liveStoreState.activeTeam,
+                savedTeams = liveStoreState.savedTeams or {},
+                equipped = liveStoreState.equippedChampionUIDs or {},
+                source = "PlayerStore",
+            }
+        end
+        return { available = false, reason = "team_state_unavailable" }
+    end
+
+    Hub.isRaidTeamSlotPopulated = function(slot, snap)
+        if not snap or not snap.available or type(slot) ~= "number" or slot < 1 or slot > 5 then
+            return false
+        end
+        if snap.activeTeam == slot then
+            return type(snap.equipped) == "table" and next(snap.equipped) ~= nil
+        end
+        local entry = type(snap.savedTeams) == "table" and (snap.savedTeams[tostring(slot)] or snap.savedTeams[slot]) or nil
+        return type(entry) == "table" and next(entry) ~= nil
+    end
+
+    Hub.updateRaidTeamCombatClock = function()
+        local st = Hub.raidTeamState
+        if Hub.isAnyChampionInCombat() then
+            Hub.markRaidCombatActivity()
+            return false, 0
+        end
+        local idle = math.max(0, os.clock() - (st.lastCombatAt or 0))
+        return idle >= OUT_OF_COMBAT_REQUIRED, idle
+    end
+
+    Hub.isRaidDropTeamConfirmedForAuto = function()
+        local _, dropSlot = Hub.getConfiguredRaidTeams()
+        if not dropSlot then return true end
+        local snap = Hub.readNativeTeamSnapshot()
+        return snap.available == true and snap.activeTeam == dropSlot and type(snap.equipped) == "table" and next(snap.equipped) ~= nil
+    end
+
+    Hub.isRaidFarmingTeamConfirmedForAction = function()
+        local farmingSlot = Hub.getConfiguredRaidTeams()
+        if not farmingSlot then return true end
+        local snap = Hub.readNativeTeamSnapshot()
+        return snap.available == true and snap.activeTeam == farmingSlot and type(snap.equipped) == "table" and next(snap.equipped) ~= nil
+    end
+
+    Hub.ensureRaidTeamSlot = function(targetSlot, purpose, disengageFirst)
+        if not targetSlot then
+            return true, "unconfigured", nil
+        end
+        if not Runtime.alive or raidRuntimeState.transitioning then
+            Hub.invalidateRaidTeamWork("transitioning")
+            return false, "transitioning", L("Aguardando transição da Raid...", "Waiting for Raid transition...")
+        end
+
+        local st = Hub.raidTeamState
+        local snap = Hub.readNativeTeamSnapshot()
+        if not snap.available then
+            Hub.invalidateRaidTeamWork("state_unavailable")
+            local msg = L("Aguardando estado nativo dos times...", "Waiting for native team state...")
+            Hub.setRaidTeamStatus(msg)
+            return false, "hold_unconfirmed", msg
+        end
+
+        -- Already confirmed on target slot: skip redundant SwitchTeam while verifying non-empty lineup.
+        if snap.activeTeam == targetSlot then
+            if type(snap.equipped) == "table" and next(snap.equipped) ~= nil then
+                st.pending = nil
+                st.holdAttackUntil = 0
+                local msg = string.format(L("Time %d confirmado (%s).", "Team %d confirmed (%s)."), targetSlot, tostring(purpose or "active"))
+                Hub.setRaidTeamStatus(msg)
+                return true, "confirmed", msg
+            end
+            Hub.invalidateRaidTeamWork("empty_active")
+            local msg = string.format(L("Time %d está vazio; ação pausada.", "Team %d is empty; holding action."), targetSlot)
+            Hub.setRaidTeamStatus(msg)
+            return false, "hold_empty", msg
+        end
+
+        -- Empty/unavailable slot check before issuing SwitchTeam.
+        if not Hub.isRaidTeamSlotPopulated(targetSlot, snap) then
+            Hub.invalidateRaidTeamWork("empty_slot")
+            local msg = string.format(L("Time %d vazio ou bloqueado; ação pausada.", "Team %d is empty or locked; holding action."), targetSlot)
+            Hub.setRaidTeamStatus(msg)
+            return false, "hold_empty", msg
+        end
+
+        local now = os.clock()
+        st.holdAttackUntil = now + 1.5
+        local worldEpoch = Hub.worldCacheEpoch or 0
+        local resultEpoch = raidRuntimeState.resultEpoch or 0
+        local generation = CombatState.generation
+        local mapId = getCurrentMapId()
+        local gmId = getCurrentGamemodeId()
+
+        if st.pending then
+            local p = st.pending
+            if p.slot ~= targetSlot or p.worldEpoch ~= worldEpoch or p.resultEpoch ~= resultEpoch
+                or p.generation ~= generation or p.configVersion ~= st.configVersion
+                or p.map ~= mapId or p.gamemode ~= gmId then
+                st.pending = nil
+            else
+                local combatClear = Hub.updateRaidTeamCombatClock()
+                if not combatClear then
+                    local msg = L("Combate ativo; reiniciando espera de 3.0s.", "Combat active; resetting 3.0s wait.")
+                    Hub.setRaidTeamStatus(msg)
+                    return false, "waiting_combat", msg
+                end
+                if now - p.sentAt < ACK_TIMEOUT_SECONDS then
+                    local msg = string.format(L("Aguardando confirmação do servidor para Time %d...", "Waiting for server confirmation of Team %d..."), targetSlot)
+                    Hub.setRaidTeamStatus(msg)
+                    return false, "waiting_ack", msg
+                end
+                st.pending = nil
+                st.lastTimeoutAt = now
+                local msg = string.format(L("Troca para Time %d não confirmada pelo servidor; segurando ação.", "Switch to Team %d not confirmed by server; holding action."), targetSlot)
+                Hub.setRaidTeamStatus(msg)
+                return false, "hold_timeout", msg
+            end
+        end
+
+        if disengageFirst and (now - (st.lastRetreatAt or 0)) >= 1.5 then
+            st.lastRetreatAt = now
+            local aa = getNetworkRemote(Config.Remotes.SetAutoAttack)
+            if aa and aa:IsA("RemoteEvent") then pcall(aa.FireServer, aa, false) end
+            local retreat = getNetworkRemote(Config.Remotes.RetreatUnits)
+            if retreat and retreat:IsA("RemoteEvent") then pcall(retreat.FireServer, retreat) end
+        end
+
+        local combatClear, idleSec = Hub.updateRaidTeamCombatClock()
+        if not combatClear then
+            local msg = string.format(
+                L("Aguardando 3.0s sem combate antes de trocar para Time %d (%.1fs/3.0s)...",
+                  "Waiting 3.0s without combat before switching to Team %d (%.1fs/3.0s)..."),
+                targetSlot, idleSec
+            )
+            Hub.setRaidTeamStatus(msg)
+            return false, "waiting_combat", msg
+        end
+
+        if st.lastTimeoutAt and (now - st.lastTimeoutAt) < RETRY_COOLDOWN_SECONDS then
+            return false, "hold_retry_wait", st.lastStatus
+        end
+
+        local switchRemote = getNetworkRemote(Config.Remotes.SwitchTeam)
+        if not switchRemote or not switchRemote:IsA("RemoteEvent") then
+            local msg = L("Remote SwitchTeam indisponível; ação pausada.", "SwitchTeam remote unavailable; holding action.")
+            Hub.setRaidTeamStatus(msg)
+            return false, "hold_unavailable", msg
+        end
+
+        local ok = pcall(switchRemote.FireServer, switchRemote, targetSlot)
+        if not ok then
+            local msg = L("Falha ao enviar SwitchTeam; ação pausada.", "Failed to send SwitchTeam; holding action.")
+            Hub.setRaidTeamStatus(msg)
+            return false, "hold_error", msg
+        end
+
+        -- Dispatch is never confirmation; wait for server-replicated ActiveTeam == targetSlot.
+        st.pending = {
+            slot = targetSlot,
+            sentAt = now,
+            worldEpoch = worldEpoch,
+            resultEpoch = resultEpoch,
+            generation = generation,
+            configVersion = st.configVersion,
+            map = mapId,
+            gamemode = gmId,
+        }
+        local msg = string.format(L("SwitchTeam(%d) enviado; aguardando confirmação...", "SwitchTeam(%d) sent; awaiting confirmation..."), targetSlot)
+        Hub.setRaidTeamStatus(msg)
+        return false, "waiting_ack", msg
+    end
+
+    Hub.gateRaidChestDropTeam = function()
+        local _, dropSlot = Hub.getConfiguredRaidTeams()
+        if not dropSlot then return true, "unconfigured", nil end
+        return Hub.ensureRaidTeamSlot(dropSlot, "Drop Team", true)
+    end
+
+    Hub.gateRaidFarmingTeam = function(purpose)
+        local farmingSlot = Hub.getConfiguredRaidTeams()
+        if not farmingSlot then return true, "unconfigured", nil end
+        local disengage = (purpose == "raid_engage" or purpose == "post_chest_restore" or purpose == "retry")
+        return Hub.ensureRaidTeamSlot(farmingSlot, purpose or "Farming Team", disengage)
+    end
+
+    Hub.raidTeamDiagnostics = function()
+        local farming, drop = Hub.getConfiguredRaidTeams()
+        local snap = Hub.readNativeTeamSnapshot()
+        local clear, idle = Hub.updateRaidTeamCombatClock()
+        local slots = {}
+        for s = 1, 5 do
+            slots[#slots + 1] = tostring(s) .. "=" .. tostring(Hub.isRaidTeamSlotPopulated(s, snap))
+        end
+        return string.format(
+            "raid teams: farming=%s drop=%s active=%s source=%s populated=[%s] combatClear=%s idle=%.1fs pending=%s status=%s",
+            tostring(farming or "None"), tostring(drop or "None"),
+            tostring(snap.available and snap.activeTeam or "unavailable"),
+            tostring(snap.source or snap.reason or "none"),
+            table.concat(slots, ","), tostring(clear), idle,
+            tostring(Hub.raidTeamState.pending and Hub.raidTeamState.pending.slot or "none"),
+            tostring(Hub.raidTeamState.lastStatus or "none")
+        )
+    end
+end
+-- END v7.8.13 NATIVE RAID TEAM SWITCHING
+
 local function isTimestampInCooldownWindow(ts)
     if type(ts) ~= "number" or ts ~= ts then
         return false
@@ -8842,6 +9227,7 @@ local function tryCastChampionAbilities(forceBurst, stillCurrent)
         end
     end
 
+    if fired > 0 and Hub.markRaidCombatActivity then Hub.markRaidCombatActivity() end
     return fired
 end
 
@@ -10173,6 +10559,7 @@ Hub.actionControls = {
     AutoTraitRoll = "trait", TraitSlotSelect = "trait",
     CustomTraitTargets = "trait", TargetTraitsSelect = "trait", MatchBaseTraitName = "trait",
     AutoOpenBossChests = "chest", AutoOpenRaidChests = "chest", AutoOpenRaidKeyChests = "chest",
+    RaidFarmingTeamSelect = "chest", RaidDropTeamSelect = "chest",
 }
 Hub.withActionLock = function(action, operation)
     if not Runtime.alive or Hub.isInitializingPreferences or Hub.applyingPreferences or Hub.restoringAutomaticSettings then return nil end
@@ -10344,6 +10731,8 @@ Hub.settingsActivationReady = function(id)
     if id == "AutoBuyMerchants" then return not Hub.pendingSettingsControls.MerchantSelect and not Hub.pendingSettingsControls.MerchantOfferSelect end
     if id == "AutoRaidMain" then
         return not Hub.pendingSettingsControls.RaidDowntimeFarm
+            and not Hub.pendingSettingsControls.RaidFarmingTeamSelect
+            and not Hub.pendingSettingsControls.RaidDropTeamSelect
             and not (Hub.raidTierState and (Hub.raidTierState.pendingSavedTier or Hub.raidTierState.pendingSavedRaid))
     end
     return true
@@ -11225,7 +11614,7 @@ Hub.buildFarmTab = function()
     addHubControl(Tabs.Main, "AddButton", {
         Title = T("Diagnóstico do Farm", "Farm Diagnostics"),
         Callback = function()
-            local report = Hub.ecsDiagnostics() .. "\n" .. Hub.streamingDiagnostics() .. "\n" .. Hub.matchResultsUiDiagnostics() .. "\n" .. Hub.chestDiagnostics("raid") .. "\n" .. Hub.raidUnlockDiagnostics() .. "\n" .. Hub.raidCatalogDiagnostics()
+            local report = Hub.ecsDiagnostics() .. "\n" .. Hub.streamingDiagnostics() .. "\n" .. Hub.matchResultsUiDiagnostics() .. "\n" .. Hub.chestDiagnostics("raid") .. "\n" .. Hub.raidUnlockDiagnostics() .. "\n" .. Hub.raidCatalogDiagnostics() .. "\n" .. (Hub.raidTeamDiagnostics and Hub.raidTeamDiagnostics() or "raid teams: unavailable")
             Hub.debugLog("FARM", report)
             Fluent:Notify({
                 Title = L("Diagnóstico do Farm", "Farm Diagnostics"),
@@ -12876,6 +13265,13 @@ local function travelToLobbyAndEnterRaid(raidEntry)
     if isInRaidInstance() or isInStageInstance() then
         return true, L("Já dentro da instância da Raid", "Already inside Raid instance")
     end
+    if Hub.gateRaidFarmingTeam then
+        local teamOk, _, teamMsg = Hub.gateRaidFarmingTeam("raid_entry")
+        if not ownsIntent() then return stop() end
+        if not teamOk then
+            return false, teamMsg or L("Aguardando confirmação do Time de Farm antes de entrar na Raid.", "Waiting for Farming Team confirmation before entering Raid.")
+        end
+    end
     local baseId, tier = resolveRaidChallengeBaseId(raidEntry), Hub.raidTierNumber(raidEntry.Tier)
     if type(baseId) ~= "string" or baseId == "" or not tier then return Hub.joinRaidParty(raidEntry, ownsIntent) end
     local mode, generation = CombatState.activeMode, CombatState.generation
@@ -13271,6 +13667,51 @@ local function buildRaidTab()
         Title = T("Atualizar Boons", "Refresh Boons"),
         Callback = function() Hub.requestRaidBoonRefresh(true) end,
     })
+
+    addHubSection(Tabs.Raid, T("Times da Raid (Troca Automática)", "Raid Teams (Auto Switch)"))
+
+    local RAID_TEAM_SLOT_VALUES = { "None", "1", "2", "3", "4", "5" }
+
+    UI.RaidFarmingTeamDropdown = addHubControl(Tabs.Raid, "AddDropdown", "RaidFarmingTeamSelect", {
+        Title = T("Time de Farm (Slots 1–5)", "Farming Team (Slots 1–5)"),
+        Description = T("Confirmado antes de entrar, dar retry ou atacar inimigos na Raid. 'None' mantém o comportamento atual.", "Confirmed before Raid entry, retry, or engaging enemies. 'None' preserves current behavior."),
+        Values = RAID_TEAM_SLOT_VALUES,
+        Multi = false,
+        Default = "None",
+    })
+
+    UI.RaidDropTeamDropdown = addHubControl(Tabs.Raid, "AddDropdown", "RaidDropTeamSelect", {
+        Title = T("Time de Drop (Slots 1–5)", "Drop Team (Slots 1–5)"),
+        Description = T("Confirmado após 3s sem combate antes de abrir baús normais/chave e mantido até confirmar as recompensas.", "Confirmed after 3s without combat before normal/key chests and retained through reward confirmation."),
+        Values = RAID_TEAM_SLOT_VALUES,
+        Multi = false,
+        Default = "None",
+    })
+
+    UI.RaidTeamStatusParagraph = addHubControl(Tabs.Raid, "AddParagraph", {
+        Title = T("Status dos Times da Raid", "Raid Team Status"),
+        Content = T("Nenhum time configurado (comportamento atual preservado).", "No team configured (preserving current behavior)."),
+    })
+
+    for _, teamDrop in ipairs({ UI.RaidFarmingTeamDropdown, UI.RaidDropTeamDropdown }) do
+        local prevTeamVal = teamDrop.Value
+        teamDrop:OnChanged(function(val)
+            if val == prevTeamVal then return end
+            prevTeamVal = val
+            if Hub.raidTeamState then
+                Hub.raidTeamState.configVersion = (Hub.raidTeamState.configVersion or 0) + 1
+                Hub.invalidateRaidTeamWork("team_setting_changed")
+            end
+            if not Hub.isInitializingPreferences and not Hub.applyingPreferences and not Hub.restoringAutomaticSettings then
+                local fSlot, dSlot = Hub.getConfiguredRaidTeams()
+                Hub.setRaidTeamStatus(string.format(
+                    L("Configurado — Farm: %s | Drop: %s", "Configured — Farming: %s | Drop: %s"),
+                    tostring(fSlot or "None"), tostring(dSlot or "None")
+                ))
+                Hub.savePersistentTogglesState()
+            end
+        end)
+    end
 
     addHubSection(Tabs.Raid, T("Baús da Raid", "Raid Chests"))
 
@@ -14663,6 +15104,33 @@ do
 end
 -- v7.1 bounded diagnostics end
 
+Hub.hasEligibleRaidChestPrompt = function(allowKeyChests, allowFreeChests)
+    if not (allowKeyChests or allowFreeChests) then return false end
+    local index = Hub.getWorkspacePromptIndex()
+    if not index or index.disposed then return false end
+    local now = os.clock()
+    local attemptedKeys = Hub.Suite and Hub.Suite.attemptedKeyChests
+    local cooldowns = Hub.Suite and Hub.Suite.chestCooldown
+    for _, prompt in ipairs(Hub.snapshotIndexMembers(index)) do
+        if prompt:IsDescendantOf(workspace) then
+            local eligible, chestType, nativeIdentity = isChestPromptCandidate(prompt, allowKeyChests, allowFreeChests, "raid")
+            if eligible then
+                local attemptIdentity = Hub.chestAttemptIdentity(prompt, nativeIdentity)
+                if chestType == "key" and (not (UI.RaidKeyChestToggle and UI.RaidKeyChestToggle.Value == true)
+                    or (attemptedKeys and attemptedKeys[attemptIdentity])) then
+                    continue
+                end
+                local key = nativeIdentity and attemptIdentity or prompt:GetFullName()
+                local prev = cooldowns and cooldowns[key]
+                if not prev or (now - prev) >= 3 then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
 Hub.performChestOpen = function(allowKeyChests, kind, stillCurrent, forceScan, seen, allowFreeChests, isManual)
     if allowFreeChests == nil then allowFreeChests = true end
     local opened, considered = 0, 0
@@ -14702,6 +15170,7 @@ Hub.performChestOpen = function(allowKeyChests, kind, stillCurrent, forceScan, s
                 and (chestType ~= "key" or (UI.RaidKeyChestToggle and UI.RaidKeyChestToggle.Value == true))
                 and (not nativeIdentity or chestType ~= "free" or isManual
                     or (UI.RaidChestToggle and UI.RaidChestToggle.Value == true))
+                and (kind ~= "raid" or isManual or not Hub.isRaidDropTeamConfirmedForAuto or Hub.isRaidDropTeamConfirmedForAuto())
         end
         if (root.Position - position).Magnitude > range then
             local destination = position + Vector3.new(0, math.min(2.5, range * 0.5), 0)
@@ -14866,7 +15335,7 @@ Hub.observeRaidFinishChest = function(prompt, chestType, identity)
     local key = Hub.chestAttemptIdentity(prompt, identity)
     if not phase.targets[key] then
         phase.targets[key] = { id = identity and identity.id, native = identity ~= nil }
-        phase.lastDiscoveredAt, phase.ready = os.clock(), false
+        phase.lastDiscoveredAt, phase.ready, phase.rewardsConfirmed = os.clock(), false, false
     end
     if (identity and identity.key ~= nil) or chestType == "key" then phase.sawLocked = true
     else phase.sawUnlocked = true end
@@ -14908,6 +15377,11 @@ Hub.raidChestPhaseReady = function(phase)
     local wantFree, wantKey = Hub.chestToggleOptions("raid")
     if not (wantFree or wantKey) then return true end
     if phase.wantFree ~= wantFree or phase.wantKey ~= wantKey then return false end
+    if Hub.raidDropTeamRequired and Hub.raidDropTeamRequired() and not phase.rewardsConfirmed then
+        if not phase.dropTeamConfirmedBeforeOpen or (not phase.ready and not Hub.isRaidDropTeamConfirmedForAuto()) then
+            return false
+        end
+    end
     local now, config = os.clock(), Config.CombatChestFinish
     local age = now - phase.startedAt
     if age >= (tonumber(config.RaidMaxWaitSeconds) or 30) then
@@ -14968,6 +15442,18 @@ Hub.finishRaidResultChests = function(mode, generation)
     if not Hub.refreshRaidFinishChestTargets(phase) and not Hub.combatChestPhaseCurrent(phase) then return false end
     if Hub.raidChestPhaseReady(phase) then return true end
     if not Hub.combatChestPhaseCurrent(phase) then return false end
+    if Hub.gateRaidChestDropTeam and Hub.raidDropTeamRequired and Hub.raidDropTeamRequired() and not phase.rewardsConfirmed then
+        local dropOk, _, dropMsg = Hub.gateRaidChestDropTeam()
+        if not dropOk then
+            phase.startedAt = os.clock()
+            Hub.raidChestFinishStatus = dropMsg or "Waiting for Drop Team confirmation before opening Raid chests..."
+            if UI.raidStatusParagraph and type(setParagraphText) == "function" then
+                setParagraphText(UI.raidStatusParagraph, Hub.raidChestFinishStatus)
+            end
+            return false
+        end
+        phase.dropTeamConfirmedBeforeOpen = true
+    end
     local now = os.clock()
     Hub.raidChestFinishStatus = "Opening enabled Raid chests before replay or lobby return..."
     if UI.raidStatusParagraph and type(setParagraphText) == "function" then
@@ -15557,7 +16043,16 @@ Hub.refreshSuiteLoop = function()
                     if CombatState.activeMode == "boss" or CombatState.activeMode == "raid" then return end
                     Hub.openChestsNow(false, "boss", ownsBossScan)
                     local wantFree, wantKey = Hub.chestToggleOptions("raid")
-                    if wantFree or wantKey then Hub.openChestsNow(wantKey, "raid", ownsRaidScan, false, nil, wantFree) end
+                    if wantFree or wantKey then
+                        if Hub.raidDropTeamRequired and Hub.raidDropTeamRequired() then
+                            if Hub.countAliveEnemies() == 0 and Hub.hasEligibleRaidChestPrompt(wantKey, wantFree) then
+                                local dropOk = Hub.gateRaidChestDropTeam()
+                                if dropOk then Hub.openChestsNow(wantKey, "raid", ownsRaidScan, false, nil, wantFree) end
+                            end
+                        else
+                            Hub.openChestsNow(wantKey, "raid", ownsRaidScan, false, nil, wantFree)
+                        end
+                    end
                 end)
             end
             task.wait(2.0)
@@ -16939,6 +17434,7 @@ stopCombatMode = function(modeToStop)
     end
     if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition() end
     if Hub.prepareRaidDowntimeHandoff then Hub.prepareRaidDowntimeHandoff() end
+    if Hub.invalidateRaidTeamWork then Hub.invalidateRaidTeamWork("mode_stopped") end
     CombatState.generation = CombatState.generation + 1
     local stoppedGeneration = CombatState.generation
     CombatState.activeMode = nil
@@ -17790,6 +18286,16 @@ Hub.runRaidDowntimeTick = function(generation)
         Hub.renderRaidDowntimeStatus(snapshot, L("Cota esgotada; terminando recompensas e voltando ao lobby...", "Allowance exhausted; finishing rewards and returning to the lobby..."))
         if not Hub.finishCombatChests("raid", "raid", generation) or not leaveOwner() then return true, true end
         if not Hub.tickRewardContinue(leaveOwner) or not leaveOwner() then return true, true end
+        if Hub.combatChestPhase and Hub.combatChestPhase.kind == "raid" and Hub.combatChestPhase.ready then
+            Hub.combatChestPhase.rewardsConfirmed = true
+        end
+        if Hub.gateRaidFarmingTeam then
+            local farmOk, _, farmMsg = Hub.gateRaidFarmingTeam("downtime_leave")
+            if not farmOk or not leaveOwner() then
+                if farmMsg then Hub.renderRaidDowntimeStatus(snapshot, farmMsg) end
+                return true, true
+            end
+        end
         if not flow.lastLeaveAt or os.clock() - flow.lastLeaveAt >= 3 then
             if Hub.sendMatchResultsLeave(leaveOwner) then flow.lastLeaveAt = os.clock() end
         end
@@ -17889,6 +18395,7 @@ end
 startCombatLoop = function(mode)
     if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition() end
     if Hub.prepareRaidDowntimeHandoff then Hub.prepareRaidDowntimeHandoff() end
+    if Hub.invalidateRaidTeamWork then Hub.invalidateRaidTeamWork("mode_started") end
     CombatState.generation = CombatState.generation + 1
     Hub.retireCombatWorker()
     local myGen = CombatState.generation
@@ -17929,7 +18436,7 @@ startCombatLoop = function(mode)
         local retreatRemote = getNetworkRemote(Config.Remotes.RetreatUnits)
 
         if not Hub.isCombatRunCurrent(mode, myGen) or not (modeToggle and modeToggle.Value) then return end
-        if mode ~= "tower" and not (Hub.bossFarmTravelBlocked and Hub.bossFarmTravelBlocked(mode, myGen)) and not (mode == "raid" and Hub.raidDowntimeBlocksRaid and Hub.raidDowntimeBlocksRaid()) and autoAttackRemote and autoAttackRemote:IsA("RemoteEvent") then
+        if mode ~= "tower" and not (Hub.bossFarmTravelBlocked and Hub.bossFarmTravelBlocked(mode, myGen)) and not (mode == "raid" and Hub.raidDowntimeBlocksRaid and Hub.raidDowntimeBlocksRaid()) and not (mode == "raid" and Hub.raidFarmingTeamRequired and Hub.raidFarmingTeamRequired() and not Hub.isRaidFarmingTeamConfirmedForAction()) and autoAttackRemote and autoAttackRemote:IsA("RemoteEvent") then
             pcall(function() autoAttackRemote:FireServer(true) end)
         end
 
@@ -18166,7 +18673,20 @@ startCombatLoop = function(mode)
                     lastInlineChestScanAt = now
                     local ownsScan = Hub.chestScanOwner("raid", mode, myGen)
                     local wantFree, wantKey = Hub.chestToggleOptions("raid")
-                    if ownsScan() then task.spawn(Hub.openChestsNow, wantKey, "raid", ownsScan, false, nil, wantFree) end
+                    if ownsScan() then
+                        if Hub.raidDropTeamRequired and Hub.raidDropTeamRequired() then
+                            if Hub.countAliveEnemies() == 0 and Hub.hasEligibleRaidChestPrompt(wantKey, wantFree) then
+                                local dropOk, _, dropMsg = Hub.gateRaidChestDropTeam()
+                                if dropOk then
+                                    task.spawn(Hub.openChestsNow, wantKey, "raid", ownsScan, false, nil, wantFree)
+                                elseif dropMsg then
+                                    setParagraphText(UI.raidStatusParagraph, dropMsg)
+                                end
+                            end
+                        else
+                            task.spawn(Hub.openChestsNow, wantKey, "raid", ownsScan, false, nil, wantFree)
+                        end
+                    end
                 end
 
                 if isMatchResultsGuiOpen() and (now - raidRuntimeState.matchOpenedAt) >= Config.RaidFlow.MatchResultsDelay then
@@ -18176,13 +18696,38 @@ startCombatLoop = function(mode)
                         task.wait(0.25)
                         continue
                     end
+                    local rewardClear = Hub.tickRewardContinue(Hub.captureRewardAutoOwner())
+                    if not Hub.isCombatRunCurrent(mode, myGen) then break end
+                    if not rewardClear then
+                        task.wait(0.25)
+                        continue
+                    end
+                    if Hub.combatChestPhase and Hub.combatChestPhase.kind == "raid" and Hub.combatChestPhase.ready then
+                        Hub.combatChestPhase.rewardsConfirmed = true
+                    end
                     if UI.AutoReplayRaidToggle and UI.AutoReplayRaidToggle.Value then
                         Hub.tickRaidReplay()
                     elseif UI.AutoReturnLobbyRaidToggle and UI.AutoReturnLobbyRaidToggle.Value then
                         local ownsLeave = Hub.raidLeaveOwner(mode, myGen)
+                        if Hub.gateRaidFarmingTeam then
+                            local farmOk, _, farmMsg = Hub.gateRaidFarmingTeam("return_lobby")
+                            if not farmOk then
+                                if farmMsg then setParagraphText(UI.raidStatusParagraph, farmMsg) end
+                                task.wait(0.25)
+                                continue
+                            end
+                        end
                         if ownsLeave() then Hub.sendMatchResultsLeave(ownsLeave) end
                         if ownsLeave() then setParagraphText(UI.raidStatusParagraph, L("Raid finalizada. Voltando ao Lobby...", "Raid finished. Returning to Lobby...")) end
                     else
+                        if Hub.gateRaidFarmingTeam then
+                            local farmOk, _, farmMsg = Hub.gateRaidFarmingTeam("post_chest_restore")
+                            if not farmOk and farmMsg then
+                                setParagraphText(UI.raidStatusParagraph, farmMsg)
+                                task.wait(0.25)
+                                continue
+                            end
+                        end
                         setParagraphText(UI.raidStatusParagraph, L("Raid finalizada. Aguardando sua escolha.", "Raid finished. Awaiting your choice."))
                     end
                     lastActiveCombatOrProgressAt = now
@@ -18300,6 +18845,17 @@ startCombatLoop = function(mode)
 
             if mode == "raid" then Hub.observeRaidProgress(raidProgress, currentTarget, now) end
 
+            if mode == "raid" and inAnyInstance and currentTarget and Hub.gateRaidFarmingTeam and Hub.raidFarmingTeamRequired and Hub.raidFarmingTeamRequired() then
+                local farmOk, _, farmMsg = Hub.gateRaidFarmingTeam("raid_engage")
+                if not Hub.isCombatRunCurrent(mode, myGen) then break end
+                if not farmOk then
+                    lastEngagedPackId = nil
+                    if farmMsg then setParagraphText(UI.raidStatusParagraph, farmMsg) end
+                    task.wait(0.25)
+                    continue
+                end
+            end
+
             if currentTarget then
                 lastActiveCombatOrProgressAt = now
                 raidRuntimeState.watchdogReplayTried = false
@@ -18368,7 +18924,7 @@ startCombatLoop = function(mode)
                         sent = sent and ownedDispatch == true
                         engageResult = sent and "dispatched" or "failed"
                         lastEngageResult = engageResult
-                        if sent then lastEngagedPackId, lastEngageAt = packServerId, now end
+                        if sent then lastEngagedPackId, lastEngageAt = packServerId, now; if Hub.markRaidCombatActivity then Hub.markRaidCombatActivity() end end
                     end
                 end
 
@@ -18704,14 +19260,30 @@ task.spawn(function()
                 Hub.tickRaidReplay()
             elseif kind == "raid" and UI.AutoReturnLobbyRaidToggle and UI.AutoReturnLobbyRaidToggle.Value then
                 if not Hub.finishCombatChests(kind, nil, generation) then continue end
+                if not Hub.tickRewardContinue(Hub.captureRewardAutoOwner()) then continue end
+                if Hub.combatChestPhase and Hub.combatChestPhase.kind == "raid" and Hub.combatChestPhase.ready then
+                    Hub.combatChestPhase.rewardsConfirmed = true
+                end
+                if Hub.gateRaidFarmingTeam then
+                    local farmOk = Hub.gateRaidFarmingTeam("return_lobby")
+                    if not farmOk then continue end
+                end
                 local ownsLeave = Hub.raidLeaveOwner(nil, generation)
                 if ownsLeave() then Hub.sendMatchResultsLeave(ownsLeave) end
             elseif kind and now - lastStandaloneChestScanAt >= 2.2 then
                 local ownsScan = Hub.standaloneResultChestOwner(kind, generation)
                 if ownsScan() then
-                    lastStandaloneChestScanAt = now
                     local wantFree, wantKey = Hub.chestToggleOptions(kind)
-                    task.spawn(Hub.openChestsNow, wantKey, kind, ownsScan, false, nil, wantFree)
+                    if kind == "raid" and Hub.raidDropTeamRequired and Hub.raidDropTeamRequired() then
+                        local dropOk = Hub.gateRaidChestDropTeam()
+                        if dropOk then
+                            lastStandaloneChestScanAt = now
+                            task.spawn(Hub.openChestsNow, wantKey, kind, ownsScan, false, nil, wantFree)
+                        end
+                    else
+                        lastStandaloneChestScanAt = now
+                        task.spawn(Hub.openChestsNow, wantKey, kind, ownsScan, false, nil, wantFree)
+                    end
                 end
             end
         end
@@ -18720,7 +19292,7 @@ task.spawn(function()
             pcall(claimWorldDropsIfAny)
         end
 
-        if CombatState.activeMode ~= "tower" and not standaloneRegen.retreat and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and (UI.AlwaysAutoAttackToggle and UI.AlwaysAutoAttackToggle.Value) and (now - lastAutoAttackSync) >= Config.AutoAttackSyncInterval then
+        if CombatState.activeMode ~= "tower" and not standaloneRegen.retreat and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and not (Hub.raidTeamWantsHoldAttack and Hub.raidTeamWantsHoldAttack()) and (UI.AlwaysAutoAttackToggle and UI.AlwaysAutoAttackToggle.Value) and (now - lastAutoAttackSync) >= Config.AutoAttackSyncInterval then
             lastAutoAttackSync = now
             local aa = getNetworkRemote(Config.Remotes.SetAutoAttack)
             if aa and aa:IsA("RemoteEvent") then
@@ -18794,6 +19366,7 @@ task.spawn(function()
         if Hub.tickIndependentBossVisits then pcall(Hub.tickIndependentBossVisits) end
         if Hub.refreshSummonsUI then pcall(Hub.refreshSummonsUI) end
         pcall(Hub.tickRaidDowntimeMaintenance)
+        if Hub.updateRaidTeamCombatClock then pcall(Hub.updateRaidTeamCombatClock) end
         pcall(Hub.tickRaidReplay)
         pcall(Hub.runRaidCardsTick)
         task.wait(0.25)
