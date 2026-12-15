@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.13: native Raid Farming/Drop team switching (ClientDataService.Fusion + Network.SwitchTeam) + validated period/used allowance policy. Run the entire bundle.
+-- Cosmic Hub v7.8.14: Merchant catalog recovery and item-list display. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_13_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_14_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -343,7 +343,7 @@ return Boot
 ]=]
 local hubSource = [=[
 local SessionRecovery = ...
--- COSMIC: maintained copy v7.8.13, 2026-12-12. Prior versions unchanged.
+-- COSMIC: maintained copy v7.8.14. Prior versions unchanged.
 -- Probe-verified native RaidRun bases/offers; confirmed joining and automatic catalog refresh.
 -- All persistent controls autosave and restore; saved automation toggles resume on rerun.
 -- Live unlock source: ClientRaidOfferService.Standing.opened_tier (probe confirmed).
@@ -14368,6 +14368,64 @@ end
 -- MERCHANTS
 -- ---------------------------------------------------------------------------
 
+-- MERCHANT CATALOG RECOVERY v7.8.14
+-- Read-only catalog binding and offer definitions. Transaction code is unchanged.
+do
+    Hub.resolveMerchantCatalog = function()
+        if not Runtime.alive then return nil end
+        local config = ReplicatedStorage:FindFirstChild("Config")
+        local module = config and config:FindFirstChild("MerchantCatalog")
+        if not module or not module:IsA("ModuleScript") then
+            MerchantCatalog, Hub.merchantCatalogModule = nil, nil
+            return nil
+        end
+        if Hub.merchantCatalogModule ~= module or type(MerchantCatalog) ~= "table" then
+            local value = safeRequire(module)
+            local latestConfig = ReplicatedStorage:FindFirstChild("Config")
+            if not Runtime.alive or latestConfig ~= config or latestConfig:FindFirstChild("MerchantCatalog") ~= module then return nil end
+            MerchantCatalog = type(value) == "table" and value or nil
+            Hub.merchantCatalogModule = MerchantCatalog and module or nil
+        end
+        return MerchantCatalog
+    end
+
+    Hub.isMerchantOfferArray = function(value)
+        if type(value) ~= "table" then return false end
+        local count = 0
+        for key in next, value do
+            count += 1
+            if count > 512 or type(key) ~= "number" or key % 1 ~= 0 or key < 1 or key > 512 then return false end
+        end
+        for index = 1, count do if rawget(value, index) == nil then return false end end
+        return true
+    end
+
+    Hub.readMerchantCatalogOffers = function(catalog, merchantId)
+        -- The supplied live report verified get(id).offers as a dense catalog array.
+        -- These are definitions; no stock or transaction eligibility is inferred.
+        if type(catalog.get) == "function" then
+            local ok, definition = pcall(catalog.get, merchantId)
+            if not Runtime.alive or catalog ~= MerchantCatalog then return nil end
+            if ok and type(definition) == "table" then
+                local offers = definition.offers or definition.Offers or definition.items or definition.Items
+                if Hub.isMerchantOfferArray(offers) then return offers end
+            end
+        end
+        -- Retain older one-argument data interfaces without guessing newer arguments.
+        if type(catalog.listedOffers) == "function" then
+            local known, count, variadic = pcall(function() return debug.info(catalog.listedOffers, "a") end)
+            if not known or variadic or count == 1 then
+                local ok, offers = pcall(catalog.listedOffers, merchantId)
+                if not Runtime.alive or catalog ~= MerchantCatalog then return nil end
+                if ok and Hub.isMerchantOfferArray(offers) then return offers end
+            end
+        end
+        return nil
+    end
+end
+-- END MERCHANT CATALOG RECOVERY v7.8.14
+
+
 Hub.MerchantCandidates = {
     "GoldMerchant", "RaidMerchant", "ShardMerchant", "DefenseMerchant",
     "CometMerchant", "CometShardMerchant", "Shop", "Merchant",
@@ -14380,6 +14438,7 @@ Hub.MerchantOfferMeta = {}
 
 -- Lista fixa + o que MerchantCatalog e PurchaseItemsConfig expuserem, sem duplicar.
 Hub.collectMerchantIds = function()
+    local catalog = Hub.resolveMerchantCatalog()
     local out, seen = {}, {}
     local function push(id)
         if type(id) == "string" and id ~= "" and not seen[id] then
@@ -14390,8 +14449,8 @@ Hub.collectMerchantIds = function()
     for _, id in ipairs(Hub.MerchantCandidates) do
         push(id)
     end
-    if type(MerchantCatalog) == "table" and type(MerchantCatalog.getAll) == "function" then
-        local okAll, allMerchants = pcall(MerchantCatalog.getAll)
+    if type(catalog) == "table" and type(catalog.getAll) == "function" then
+        local okAll, allMerchants = pcall(catalog.getAll)
         if okAll and type(allMerchants) == "table" then
             for k, v in pairs(allMerchants) do
                 if type(k) == "string" then
@@ -14420,6 +14479,8 @@ Hub.collectMerchantIds = function()
 end
 
 Hub.collectMerchantOffers = function(merchantIds)
+    local catalog = Hub.resolveMerchantCatalog()
+    local readStatus = { available = type(catalog) == "table", loadedMerchants = 0, unavailableMerchants = 0 }
     local out = { "All Offers" }
     local meta = {}
     local seen = { ["All Offers"] = true }
@@ -14445,21 +14506,10 @@ Hub.collectMerchantOffers = function(merchantIds)
         end
     end
 
-    if type(MerchantCatalog) == "table" then
+    if type(catalog) == "table" then
         for _, merchantId in ipairs(targets) do
-            local offers = nil
-            if type(MerchantCatalog.listedOffers) == "function" then
-                local okL, resL = pcall(MerchantCatalog.listedOffers, merchantId)
-                if okL and type(resL) == "table" then
-                    offers = resL
-                end
-            end
-            if type(offers) ~= "table" and type(MerchantCatalog.get) == "function" then
-                local okG, resG = pcall(MerchantCatalog.get, merchantId)
-                if okG and type(resG) == "table" then
-                    offers = resG.offers or resG.Offers or resG.items or resG.Items
-                end
-            end
+            local offers = Hub.readMerchantCatalogOffers(catalog, merchantId)
+            if offers then readStatus.loadedMerchants += 1 else readStatus.unavailableMerchants += 1 end
             if type(offers) == "table" then
                 for idx, offer in ipairs(offers) do
                     local itemName = nil
@@ -14480,6 +14530,8 @@ Hub.collectMerchantOffers = function(merchantIds)
     end
 
 
+    readStatus.offerCount = #out - 1
+    Hub.merchantCatalogReadStatus = readStatus
     Hub.MerchantOfferMeta = meta
     return out
 end
@@ -16278,6 +16330,20 @@ local function buildMerchantTab()
         end
         if type(UI.MerchantOfferDropdown.Display) == "function" then
             UI.MerchantOfferDropdown:Display()
+        end
+        if not (Hub.pendingActions and Hub.pendingActions.merchant) then
+            local state = Hub.merchantCatalogReadStatus or {}
+            local message
+            if #selected == 0 then
+                message = L("Selecione um merchant para listar os itens.", "Select a merchant to list its items.")
+            elseif not state.available then
+                message = L("Catálogo indisponível; use Atualizar após o jogo carregar.", "Merchant catalog unavailable; use Refresh after the game loads.")
+            elseif (state.unavailableMerchants or 0) > 0 then
+                message = string.format(L("%d itens do catálogo; alguns merchants indisponíveis. Atualize para tentar novamente.", "%d catalog items loaded; some merchants unavailable. Refresh to retry."), #offers - 1)
+            else
+                message = string.format(L("%d itens do catálogo carregados. O estoque atual pode variar.", "%d catalog items loaded. Live stock may differ."), #offers - 1)
+            end
+            setParagraphText(UI.merchantStatusParagraph, message)
         end
     end
 
