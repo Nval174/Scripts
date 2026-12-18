@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.15 (Raid limit patch): native LoadTeam/lineup confirmation preserved. Run the entire bundle.
+-- Cosmic Hub v7.8.15 Raid patch fix1: corrected Raid status helper scope. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_15_raid_patch_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_15_raid_patch_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -3677,6 +3677,7 @@ raidRuntimeState = {
     lastTransitionId = nil,
 }
 
+local setParagraphText
 -- BEGIN v7.8.15 USER RAID RUN BUDGET
 do
  local newCounter=(function()
@@ -4355,7 +4356,7 @@ local function formatReadableValue(val, depth)
 end
 
 Hub.paragraphTextCache = setmetatable({}, { __mode = "k" })
-local function setParagraphText(paragraph, text)
+setParagraphText = function(paragraph, text)
     if not paragraph or Hub.paragraphTextCache[paragraph] == text then return end
     local ok = false
     if type(paragraph.SetDesc) == "function" then
