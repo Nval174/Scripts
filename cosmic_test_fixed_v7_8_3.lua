@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.15 Raid patch fix1: corrected Raid status helper scope. Run the entire bundle.
+-- Cosmic Hub v7.8.16: Auto Defense. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_15_raid_patch_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -343,7 +343,7 @@ return Boot
 ]=]
 local hubSource = [=[
 local SessionRecovery = ...
--- COSMIC: maintained copy v7.8.15. Prior versions unchanged.
+-- COSMIC: maintained copy v7.8.16. Prior versions unchanged.
 -- Probe-verified native RaidRun bases/offers; confirmed joining and automatic catalog refresh.
 -- All persistent controls autosave and restore; saved automation toggles resume on rerun.
 -- Live unlock source: ClientRaidOfferService.Standing.opened_tier (probe confirmed).
@@ -1077,7 +1077,7 @@ local selectedBossEntry = nil
 local selectedRaidEntry = nil
 local CombatState = {
     generation = 0,
-    activeMode = nil, -- "farm" | "boss" | "raid" | "tower" | "watch" (temporary boss visit) | nil
+    activeMode = nil, -- "farm" | "boss" | "raid" | "tower" | "defense" | "watch" (temporary boss visit) | nil
 }
 Hub.isCombatRunCurrent = function(mode, generation)
     return Runtime.alive and not Hub.isInitializingPreferences and not Hub.applyingPreferences and not Hub.restoringAutomaticSettings
@@ -2642,7 +2642,7 @@ local function isInRaidInstance()
     if type(gm) == "string" then
         local mode = string.lower(gm)
         if mode == "raid" then return true end
-        if mode == "overworld" or mode == "lobby" or mode == "stage" or mode == "boss" then return false end
+        if mode == "defense" or mode == "overworld" or mode == "lobby" or mode == "stage" or mode == "boss" then return false end
     end
     local mid = getCurrentMapId()
     if type(mid) == "string" and string.find(string.lower(mid), "raid", 1, true) ~= nil then
@@ -2669,7 +2669,7 @@ local function isInStageInstance()
     if type(gm) == "string" then
         local mode = string.lower(gm)
         if mode == "stage" or mode == "boss" then return true end
-        if mode == "overworld" or mode == "lobby" or mode == "raid" then return false end
+        if mode == "defense" or mode == "overworld" or mode == "lobby" or mode == "raid" then return false end
     end
     local mid = getCurrentMapId()
     if type(mid) == "string" then
@@ -5155,7 +5155,7 @@ Hub.joinRaidParty = function(entry, owner)
 end
 
 Hub.scheduleRaidJoinFromLobby = function()
-    if CombatState.activeMode == "tower" or Hub.raidJoinTransaction or Hub.raidJoinScheduled or not selectedRaidEntry then return end
+    if (CombatState.activeMode == "tower" or CombatState.activeMode == "defense") or Hub.raidJoinTransaction or Hub.raidJoinScheduled or not selectedRaidEntry then return end
     local entry = selectedRaidEntry
     local current = Hub.captureRaidJoinOwner(entry)
     local token = {}
@@ -5163,7 +5163,7 @@ Hub.scheduleRaidJoinFromLobby = function()
     task.defer(function()
         if Hub.raidJoinScheduled ~= token then return end
         Hub.raidJoinScheduled = nil
-        if CombatState.activeMode == "tower" or not current() or not raidRuntimeState.inLobby or raidRuntimeState.lobbyState ~= "selecting" then return end
+        if (CombatState.activeMode == "tower" or CombatState.activeMode == "defense") or not current() or not raidRuntimeState.inLobby or raidRuntimeState.lobbyState ~= "selecting" then return end
         if (UI.AutoEnterRaidToggle and UI.AutoEnterRaidToggle.Value) or (UI.AutoRaidToggle and UI.AutoRaidToggle.Value) then
             Hub.joinRaidParty(entry, current)
         end
@@ -6442,6 +6442,7 @@ end
 -- be replaced, while attempt timestamps still preserve the send retry interval.
 Hub.runRaidCardsTick = function(workerMode, generation, readyOnly)
     if Hub.isInitializingPreferences or Hub.applyingPreferences or Hub.restoringAutomaticSettings then return false end
+    if CombatState.activeMode == "defense" or workspace:GetAttribute("GamemodeId") == "defense" then return false end
     if workerMode == "raid" then
         if not Hub.isCombatRunCurrent("raid", generation) or CombatState.intentionalStop
             or not (UI.AutoRaidToggle and UI.AutoRaidToggle.Value) then return false end
@@ -7126,6 +7127,7 @@ end
 
 -- Replay has its own non-blocking driver; chest/prompt/regen waits cannot hold it.
 Hub.tickRaidReplay = function()
+    if CombatState.activeMode == "defense" or workspace:GetAttribute("GamemodeId") == "defense" then return false end
     if Hub.isInitializingPreferences or Hub.applyingPreferences or Hub.restoringAutomaticSettings then return false end
     if not (UI.AutoReplayRaidToggle and UI.AutoReplayRaidToggle.Value) or raidRuntimeState.transitioning then return false end
     if Hub.raidDowntimeBlocksRaid and Hub.raidDowntimeBlocksRaid() then return false end
@@ -7427,7 +7429,7 @@ Hub.bindNetworkListeners = function()
             Hub.raidJoinReady = nil
             return
         end
-        if CombatState.activeMode == "tower" then return end
+        if (CombatState.activeMode == "tower" or CombatState.activeMode == "defense") then return end
         local ready = Hub.raidJoinReady
         if ready and not Hub.isConfirmedRaidParty(ready.baseId, ready.tier, ready.wildcardId) then Hub.raidJoinReady = nil end
         if raidRuntimeState.lobbyState == "selecting" then
@@ -7436,11 +7438,11 @@ Hub.bindNetworkListeners = function()
             elseif (UI.AutoBossToggle and UI.AutoBossToggle.Value) or (UI.AutoEnterBossGateToggle and UI.AutoEnterBossGateToggle.Value) then
                 local lobbyGeneration = CombatState.generation
                 task.defer(function()
-                    if Runtime.alive and CombatState.activeMode ~= "tower" and CombatState.generation == lobbyGeneration
+                    if Runtime.alive and (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense") and CombatState.generation == lobbyGeneration
                         and raidRuntimeState.inLobby and raidRuntimeState.lobbyState == "selecting"
                         and ((UI.AutoBossToggle and UI.AutoBossToggle.Value) or (UI.AutoEnterBossGateToggle and UI.AutoEnterBossGateToggle.Value)) then
                         sendLobbySetReady(function()
-                            return CombatState.activeMode ~= "tower" and CombatState.generation == lobbyGeneration
+                            return (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense") and CombatState.generation == lobbyGeneration
                         end)
                     end
                 end)
@@ -7453,10 +7455,41 @@ Hub.bindNetworkListeners = function()
     connectIncoming(Config.Remotes.MatchResultsOutcomeBanner, function(payload) Hub.markMatchResults("outcome", payload) end)
 
     connectIncoming("Tower_Result", Hub.observeTowerResult)
-    connectIncoming("Gamemode_RunReset", Hub.resetTowerRun)
+    connectIncoming("Gamemode_RunReset", function(...)
+        Hub.resetTowerRun(...)
+        Hub.defenseInbox = nil
+        if Hub.Defense and Hub.Defense.reset then Hub.Defense.reset() end
+    end)
+    connectIncoming("Defense_Reserves", function(ids, runId)
+        if Hub.Defense and Hub.Defense.reservesEvent then Hub.Defense.reservesEvent(ids,runId)
+        elseif workspace:GetAttribute("GamemodeId") == "defense" then
+            local inbox = Hub.defenseInbox or {}
+            if inbox.runId and inbox.runId ~= runId then inbox = {} end
+            inbox.reserves, inbox.runId = {ids=ids,runId=runId}, runId
+            inbox.state, inbox.world = ReplicatedStorage:FindFirstChild("GamemodeState"), Hub.worldCacheEpoch or 0
+            Hub.defenseInbox = inbox
+        end
+    end)
+    connectIncoming("Defense_Posts", function(posts)
+        if Hub.Defense and Hub.Defense.postsEvent then Hub.Defense.postsEvent(posts)
+        elseif workspace:GetAttribute("GamemodeId") == "defense" then
+            local inbox = Hub.defenseInbox or {}
+            inbox.posts, inbox.state, inbox.world = posts, ReplicatedStorage:FindFirstChild("GamemodeState"), Hub.worldCacheEpoch or 0
+            Hub.defenseInbox = inbox
+        end
+    end)
 
     connectIncoming(Config.Remotes.MatchResultsSnapshot, function(payload)
         Hub.observeTowerSnapshot(payload)
+        if Hub.Defense and Hub.Defense.snapshotEvent then Hub.Defense.snapshotEvent(payload)
+        elseif type(payload) == "table" and payload.gamemodeId == "defense" and workspace:GetAttribute("GamemodeId") == "defense" then
+            local inbox = Hub.defenseInbox or {}
+            if inbox.runId and inbox.runId ~= payload.runId then inbox = {} end
+            inbox.snapshot, inbox.runId = payload, payload.runId
+            inbox.state, inbox.world = ReplicatedStorage:FindFirstChild("GamemodeState"), Hub.worldCacheEpoch or 0
+            Hub.defenseInbox = inbox
+        end
+        if type(payload) == "table" and payload.gamemodeId == "defense" then return end
         if type(payload) == "table" then
             if Hub.isLiveRaidContext() and not Hub.isCompatibleRaidResult(payload) then return end
             if type(payload.activityId) == "string" and payload.activityId ~= "" then
@@ -7527,12 +7560,14 @@ Hub.bindNetworkListeners = function()
     end)
 
     connectIncoming(Config.Remotes.TeleportTransitionBegin, function(transitionId)
+        Hub.setRaidTransition(true, transitionId)
+        Hub.defenseInbox = nil
+        if Hub.Defense and Hub.Defense.reset then Hub.Defense.reset() end
         if Hub.invalidateRaidTeamWork then Hub.invalidateRaidTeamWork("teleport_begin") end
         if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition() end
         if Hub.sessionRecovery then Hub.sessionRecovery:beginTransition(transitionId) end
         Hub.resetTowerRun()
         Hub.savePersistentTogglesState()
-        Hub.setRaidTransition(true, transitionId)
         Hub.clearRaidResultState()
         if type(transitionId) == "string" and transitionId ~= "" then
             raidRuntimeState.lastTransitionId = transitionId
@@ -10988,7 +11023,7 @@ Hub.autoSettingsRevision, Hub.autoSettingsDirty = 0, false
 Hub.settingsExcluded = { CosmicProfileName = true, CosmicProfileSelect = true, SingleCodeInput = true, RaidBoonToMove = true }
 Hub.settingsUnavailable = { AutoExecOnTeleport = true, AutoRetreatRegen = true }
 Hub.settingsActivationOrder = { "RefreshTraitChampionsToggle", "AutoCollectAllQuests", "AutoAcceptAllQuests",
-    "AutoClaimRewards", "AutoBuyMerchants", "AutoSummonContinuousToggle", "AutoTraitRoll", "Auto Click", "AutoBoss", "AutoRaidMain", "AutoTower" }
+    "AutoClaimRewards", "AutoBuyMerchants", "AutoSummonContinuousToggle", "AutoTraitRoll", "Auto Click", "AutoBoss", "AutoRaidMain", "AutoTower", "AutoDefense" }
 Hub.settingsActivationIds = {}
 for _, id in ipairs(Hub.settingsActivationOrder) do Hub.settingsActivationIds[id] = true end
 
@@ -11115,6 +11150,13 @@ Hub.applyRegisteredSetting = function(id, entry)
 end
 
 Hub.settingsActivationReady = function(id)
+    if id == "AutoDefense" then
+        for _, key in ipairs({"DefenseTargetPriority","DefenseGemFirst","DefenseAutoNext","DefenseAutoRetry","DefenseAutoPlace",
+            "DefenseReserveA","DefenseReserveB","DefenseReserveLane","DefenseAutoBoons","DefenseBoonPriority","DefenseAutoForfeit","DefenseForfeitWave"}) do
+            if Hub.pendingSettingsControls[key] then return false end
+        end
+        return Hub.tickDefenseFlow ~= nil
+    end
     if id == "AutoTower" then
         return not Hub.pendingSettingsControls.TowerKindSelect
             and not Hub.pendingSettingsControls.TowerTargetPrioritySelect
@@ -11177,7 +11219,10 @@ Hub.restoreAutomaticSettings = function(saved)
             end
         end
         -- A corrupt combination cannot activate multiple central combat modes.
-        if saved.controls.AutoTower and saved.controls.AutoTower.value == true then
+        if saved.controls.AutoDefense and saved.controls.AutoDefense.value == true then
+            Hub.pendingSettingsActivations["Auto Click"], Hub.pendingSettingsActivations.AutoBoss,
+                Hub.pendingSettingsActivations.AutoRaidMain, Hub.pendingSettingsActivations.AutoTower = nil, nil, nil, nil
+        elseif saved.controls.AutoTower and saved.controls.AutoTower.value == true then
             Hub.pendingSettingsActivations["Auto Click"], Hub.pendingSettingsActivations.AutoBoss, Hub.pendingSettingsActivations.AutoRaidMain = nil, nil, nil
         elseif saved.controls.AutoRaidMain and saved.controls.AutoRaidMain.value == true then
             Hub.pendingSettingsActivations["Auto Click"], Hub.pendingSettingsActivations.AutoBoss = nil, nil
@@ -11554,6 +11599,7 @@ local Tabs = {
     Trait    = addHubTab(T("Traits", "Traits"), "sparkles"),
     Raid     = addHubTab(T("Raids", "Raids"), "shield"),
     Tower    = addHubTab(T("Torre", "Tower"), "layers"),
+    Defense  = addHubTab("Defense", "shield"),
     Merchant = addHubTab(T("Mercador", "Merchant"), "shopping-cart"),
     Summons  = addHubTab(T("Invocações", "Summons"), "star"),
     Quests   = addHubTab(T("Missões", "Quests"), "scroll-text"),
@@ -12161,6 +12207,65 @@ Hub.buildTowerTab = function()
 end
 Hub.buildTowerTab()
 -- END v7.5 TOWER TAB
+
+-- BEGIN v7.8.16 DEFENSE UI
+Hub.Defense = {}
+UI.defenseStatusParagraph = addHubControl(Tabs.Defense, 'AddParagraph', {
+    Title = 'Defense Status', Content = 'Auto Defense paused.',
+})
+UI.AutoDefenseToggle = addHubControl(Tabs.Defense, 'AddToggle', 'AutoDefense', {
+    Title = 'Auto Defense', Default = false,
+})
+UI.DefensePriorityDropdown = addHubControl(Tabs.Defense, 'AddDropdown', 'DefenseTargetPriority', {
+    Title = 'Target Priority', Values = RAID_PRIORITY_CHOICES.EN, Multi = false, Default = 1,
+})
+UI.DefenseGemFirstToggle = addHubControl(Tabs.Defense, 'AddToggle', 'DefenseGemFirst', {
+    Title = 'Gem Chest First', Description = 'Prioritize live, attackable Gem Chests when detected.', Default = true,
+})
+UI.DefenseNextToggle = addHubControl(Tabs.Defense, 'AddToggle', 'DefenseAutoNext', {
+    Title = 'Auto Next Wave', Description = 'Wait for the server to confirm the current wave is cleared.', Default = true,
+})
+UI.DefenseRetryToggle = addHubControl(Tabs.Defense, 'AddToggle', 'DefenseAutoRetry', {
+    Title = 'Auto Retry After Defeat', Default = true,
+})
+UI.DefensePlaceToggle = addHubControl(Tabs.Defense, 'AddToggle', 'DefenseAutoPlace', {
+    Title = 'Auto Place Reserves', Description = 'Confirm both selected reserved units before farming. Uses the game\'s reserve list.', Default = false,
+})
+UI.DefenseReserveA = addHubControl(Tabs.Defense, 'AddDropdown', 'DefenseReserveA', {
+    Title = 'First Reserved Unit', Values = {'1','2','3','4','5','6'}, Multi = false, Default = 1,
+})
+UI.DefenseReserveB = addHubControl(Tabs.Defense, 'AddDropdown', 'DefenseReserveB', {
+    Title = 'Second Reserved Unit', Values = {'1','2','3','4','5','6'}, Multi = false, Default = 2,
+})
+UI.DefenseLane = addHubControl(Tabs.Defense, 'AddDropdown', 'DefenseReserveLane', {
+    Title = 'Reserve Outpost', Values = {'Center','Left','Right'}, Multi = false, Default = 1,
+})
+UI.defenseReservesParagraph = addHubControl(Tabs.Defense, 'AddParagraph', {
+    Title = 'Reserved Units', Content = 'The native reserved inventory IDs will appear when the menu or run is ready.',
+})
+UI.DefenseBoonsToggle = addHubControl(Tabs.Defense, 'AddToggle', 'DefenseAutoBoons', {
+    Title = 'Auto Defense Boons', Default = true,
+})
+UI.DefenseBoonPriority = addHubControl(Tabs.Defense, 'AddInput', 'DefenseBoonPriority', {
+    Title = 'Boon Priority (first to last)',
+    Description = 'Comma-separated: Frenzy, Might, Quickcast, Finisher, Fortitude, Reinforcements. Unlisted offered boons follow.',
+    Default = 'Frenzy, Might, Quickcast, Finisher, Fortitude, Reinforcements', Finished = true,
+})
+UI.DefenseForfeitToggle = addHubControl(Tabs.Defense, 'AddToggle', 'DefenseAutoForfeit', {
+    Title = 'Auto Forfeit After Wave', Default = false,
+})
+UI.DefenseForfeitWave = addHubControl(Tabs.Defense, 'AddInput', 'DefenseForfeitWave', {
+    Title = 'Waves to Clear Before Forfeit', Description = 'Forfeit through the native dialog, then stop Auto Defense.',
+    Default = '20', Numeric = true, Finished = true,
+})
+for _, control in ipairs({UI.DefenseReserveA, UI.DefenseReserveB, UI.DefenseLane, UI.DefensePlaceToggle}) do
+    control:OnChanged(function()
+        if not Hub.isInitializingPreferences and not Hub.applyingPreferences and not Hub.restoringAutomaticSettings
+            and UI.AutoDefenseToggle.Value and startCombatLoop then startCombatLoop('defense') end
+    end)
+end
+-- END v7.8.16 DEFENSE UI
+
 
 
 -- ============================================================================
@@ -12876,10 +12981,10 @@ local function forceUnlockClientPasses()
     end
 
     local aa = getNetworkRemote(Config.Remotes.SetAutoAttack)
-    if CombatState.activeMode ~= "tower" and aa and aa:IsA("RemoteEvent") then
+    if (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense") and aa and aa:IsA("RemoteEvent") then
         pcall(function()
             local fire = aa.FireServer
-            if CombatState.activeMode ~= "tower" and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and CombatState.activeMode ~= "tower" then fire(aa, true) end
+            if (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense") and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense") then fire(aa, true) end
         end)
     end
     return #passKeys, fired
@@ -18068,7 +18173,7 @@ Hub.tickIndependentBossVisits = function()
         or Hub.raidDowntimeJob or Hub.bossFarmExcursion or next(Hub.pendingActions or {})
         or next(Hub.pendingSettingsActivations or {}) or (Hub.pendingSettingsControls and Hub.pendingSettingsControls.FarmBossTargets)
         or os.clock() < (Hub.independentBossNextScan or 0) then return false end
-    for _, key in ipairs({ "AutoFarmToggle", "AutoRaidToggle", "AutoBossToggle", "AutoTowerToggle", "AutoEnterBossGateToggle", "AutoEnterRaidToggle" }) do
+    for _, key in ipairs({ "AutoFarmToggle", "AutoRaidToggle", "AutoBossToggle", "AutoTowerToggle", "AutoDefenseToggle", "AutoEnterBossGateToggle", "AutoEnterRaidToggle" }) do
         if UI[key] and UI[key].Value then return false end
     end
     local generation, character, root, world, epoch, intent, toggle = CombatState.generation, getCharacter(), getCharacterRoot(), getCurrentOverworldWorldId(), Hub.worldCacheEpoch or 0, Hub.farmHuntIntent or 0, UI.FarmBossWatchToggle
@@ -18078,7 +18183,7 @@ Hub.tickIndependentBossVisits = function()
             or UI.FarmBossWatchToggle ~= toggle or not toggle.Value or (Hub.farmHuntIntent or 0) ~= intent
             or next(Hub.pendingActions or {}) or next(Hub.pendingSettingsActivations or {})
             or (Hub.pendingSettingsControls and Hub.pendingSettingsControls.FarmBossTargets) then return false end
-        for _, key in ipairs({ "AutoFarmToggle", "AutoRaidToggle", "AutoBossToggle", "AutoTowerToggle", "AutoEnterBossGateToggle", "AutoEnterRaidToggle" }) do
+        for _, key in ipairs({ "AutoFarmToggle", "AutoRaidToggle", "AutoBossToggle", "AutoTowerToggle", "AutoDefenseToggle", "AutoEnterBossGateToggle", "AutoEnterRaidToggle" }) do
             if UI[key] and UI[key].Value then return false end
         end
         return getCharacter() == character and getCharacterRoot() == root and getCurrentOverworldWorldId() == world
@@ -18855,6 +18960,527 @@ Hub.onRaidDowntimeToggleChanged = function()
 end
 -- END v7.6 RAID DOWNTIME CONTROLLER
 
+-- BEGIN v7.8.16 DEFENSE RUNTIME
+do
+    local D = Hub.Defense or {}
+    Hub.Defense = D
+    D.policy = (function()
+local P = {}
+function P.reserveIds(roster, a, b)
+    if type(roster) ~= 'table' then return nil, 'Reserved roster unavailable' end
+    local out = {}
+    for _, index in ipairs({a, b}) do
+        if type(index) ~= 'number' or index % 1 ~= 0 or index < 1 or index > 6 then return nil, 'Choose reserve indices 1-6' end
+        local id = roster[index]
+        if type(id) ~= 'string' or id == '' then return nil, 'Selected reserve index is empty' end
+        if table.find(out, id) then return nil, 'Choose two different reserved units' end
+        out[#out + 1] = id
+    end
+    if #out ~= 2 then return nil, 'Choose two reserved units' end
+    return out
+end
+function P.placed(posts, ids, lane)
+    if type(posts) ~= 'table' or type(ids) ~= 'table' or #ids ~= 2 then return false end
+    for _, id in ipairs(ids) do
+        local p = posts[id]
+        if type(p) ~= 'table' or p.lane ~= lane or p.readyAt ~= nil or p.from ~= nil
+            or p.swapWith ~= nil or p.health == 0 then return false end
+    end
+    return true
+end
+function P.pick(offer, priority, runId, wave, now)
+    if type(offer) ~= 'table' or offer.runId ~= runId or offer.wave ~= wave or offer.chosen
+        or type(offer.choices) ~= 'table' or type(offer.endsAt) ~= 'number' or now >= offer.endsAt then return nil end
+    for _, id in ipairs(priority) do if table.find(offer.choices, id) then return id end end
+    for _, id in ipairs(offer.choices) do if type(id) == 'string' then return id end end
+    return nil
+end
+function P.context(c)
+    return c and c.mode == 'defense' and c.activity == 'default' and type(c.runId) == 'string' and c.runId ~= ''
+        and type(c.wave) == 'number' and c.wave >= 1 and c.wave % 1 == 0
+        and type(c.cleared) == 'number' and c.cleared >= 0
+end
+function P.canFight(c)
+    return P.context(c) and c.status == 'ongoing' and type(c.lives) == 'number' and c.lives > 0 and c.cleared < c.wave
+end
+function P.canAdvance(c, now)
+    return P.context(c) and c.status == 'ongoing' and type(c.lives) == 'number' and c.lives > 0
+        and c.cleared >= c.wave and type(c.nextAt) == 'number' and now >= c.nextAt
+end
+function P.shouldForfeit(c, limit)
+    return P.context(c) and c.status == 'ongoing' and type(limit) == 'number' and limit >= 1
+        and limit % 1 == 0 and c.cleared >= limit
+end
+return P
+
+    end)()
+    local P = D.policy
+    local function mode() return workspace:GetAttribute('GamemodeId') end
+    local function state() return ReplicatedStorage:FindFirstChild('GamemodeState') end
+    local function enabled(control) return control and control.Value == true end
+    local function value(control) return control and control.Value end
+    local function status(text)
+        D.status = text
+        setParagraphText(UI.defenseStatusParagraph, text)
+    end
+    local function base(generation)
+        local epoch = D.epoch
+        return function()
+            return Hub.isCombatRunCurrent('defense', generation) and enabled(UI.AutoDefenseToggle)
+                and not raidRuntimeState.transitioning and D.epoch == epoch
+        end
+    end
+    local function path(root, names)
+        for _, name in ipairs(names) do root = root and root:FindFirstChild(name) end
+        return root
+    end
+    local function gui(names) return path(LocalPlayer:FindFirstChild('PlayerGui'), names) end
+    local function visible(node)
+        if not node or not node.Parent then return false end
+        local cursor = node
+        while cursor and cursor ~= LocalPlayer do
+            if cursor:IsA('GuiObject') and not cursor.Visible then return false end
+            if cursor:IsA('LayerCollector') and not cursor.Enabled then return false end
+            cursor = cursor.Parent
+        end
+        return cursor == LocalPlayer
+    end
+    local function buttonReady(button)
+        return button and button:IsA('GuiButton') and visible(button) and button.Active and button.Interactable
+    end
+    local function activate(names, owner)
+        if not owner() then return false end
+        local button = gui(names)
+        if not buttonReady(button) or typeof(firesignal) ~= 'function' then return false end
+        local signal = button.Activated
+        if not owner() or gui(names) ~= button or not buttonReady(button) then return false end
+        return pcall(firesignal, signal)
+    end
+    local function module(names)
+        local instance = path(ReplicatedStorage, names)
+        if not instance or not instance:IsA('ModuleScript') then return nil end
+        local ok, result = pcall(require, instance)
+        return ok and result or nil
+    end
+    local function fusion()
+        return module({'Packages','Fusion'})
+    end
+    local function lobbyData()
+        local f = fusion()
+        local service = module({'Client','services','ClientLobbyService'})
+        if not f or not service then return nil end
+        local ok, lobby, roster, ready = pcall(function()
+            return f.peek(service.CurrentLobby), f.peek(service.DefenseReserves), f.peek(service.IsReady)
+        end)
+        if ok then return lobby, roster, ready end
+    end
+    local function offer()
+        local f = fusion()
+        local globals = module({'Client','services','ClientUIService','UIGlobals'})
+        if not f or not globals or not globals.DefenseOffer then return nil end
+        local ok, result = pcall(f.peek, globals.DefenseOffer)
+        return ok and result or nil
+    end
+    local function takenCount(id)
+        local f = fusion()
+        local globals = module({'Client','services','ClientUIService','UIGlobals'})
+        if not f or not globals or not globals.DefenseCardsTaken then return nil end
+        local ok, cards = pcall(f.peek, globals.DefenseCardsTaken)
+        if not ok or type(cards) ~= 'table' then return nil end
+        local count = 0
+        for _, card in pairs(cards) do if card == id then count = count + 1 end end
+        return count
+    end
+    local function context()
+        local s, snapshot = state(), D.snapshot
+        if mode() ~= 'defense' or not s or s ~= D.state or type(snapshot) ~= 'table'
+            or snapshot.runId ~= D.runId or D.world ~= (Hub.worldCacheEpoch or 0) then return nil end
+        return { mode = 'defense', activity = s:GetAttribute('ActivityId'), runId = D.runId,
+            wave = s:GetAttribute('WaveNumber'), lives = s:GetAttribute('DefenseLives'),
+            nextAt = s:GetAttribute('DefenseNextWaveAvailableAt'), status = snapshot.status,
+            cleared = type(snapshot.stats) == 'table' and snapshot.stats.wavesCleared or nil,
+            state = s, snapshot = snapshot, epoch = D.epoch, world = D.world }
+    end
+    local function ownerFor(generation, c, requireWave)
+        local owns = base(generation)
+        return function()
+            if not owns() then return false end
+            local now = context()
+            return now and now.state == c.state and now.runId == c.runId and now.epoch == c.epoch
+                and now.world == c.world and now.activity == c.activity and now.status == c.status
+                and (not requireWave or now.wave == c.wave)
+        end
+    end
+    function D.reset()
+        D.epoch = (D.epoch or 0) + 1
+        D.runId, D.snapshot, D.reserves, D.posts, D.state, D.flow = nil, nil, nil, {}, nil, nil
+    end
+    function D.reservesEvent(ids, runId)
+        if mode() ~= 'defense' or type(ids) ~= 'table' or type(runId) ~= 'string' or runId == '' then return end
+        if D.runId ~= runId or D.state ~= state() then D.reset() end
+        D.runId, D.reserves, D.state, D.world = runId, table.clone(ids), state(), Hub.worldCacheEpoch or 0
+    end
+    function D.postsEvent(posts)
+        if mode() == 'defense' and D.runId and D.state == state() and D.world == (Hub.worldCacheEpoch or 0) and type(posts) == 'table' then
+            D.posts = posts
+        end
+    end
+    function D.snapshotEvent(snapshot)
+        if mode() ~= 'defense' or type(snapshot) ~= 'table' or snapshot.gamemodeId ~= 'defense'
+            or snapshot.activityId ~= 'default' or type(snapshot.runId) ~= 'string' or snapshot.runId == '' then return end
+        if D.runId and snapshot.runId ~= D.runId then return end
+        D.runId, D.snapshot, D.state, D.world = snapshot.runId, snapshot, state(), Hub.worldCacheEpoch or 0
+    end
+    local function renderReserves(roster)
+        if type(roster) ~= 'table' then return end
+        local lines = {}
+        for i, id in ipairs(roster) do lines[#lines + 1] = tostring(i)..': '..tostring(id) end
+        setParagraphText(UI.defenseReservesParagraph, #lines > 0 and table.concat(lines, '\n') or 'No native reserves available.')
+    end
+    local function reserveFile() return 'cosmic_defense_reserves_'..tostring(LocalPlayer.UserId)..'.json' end
+    local function saveReserves(roster, owns)
+        if type(roster) ~= 'table' or not owns() or typeof(writefile) ~= 'function' then return false end
+        local ok, encoded = pcall(HttpService.JSONEncode, HttpService, {
+            gameId=10778033190,userId=LocalPlayer.UserId,createdAt=os.time(),ids=roster,
+        })
+        if not ok or not owns() then return false end
+        local wrote, result = pcall(writefile, reserveFile(), encoded)
+        return wrote and result ~= false
+    end
+    local function restoreReserves(owns)
+        if type(D.reserves) == 'table' or typeof(readfile) ~= 'function' or not owns() then return end
+        local ok, raw = pcall(readfile, reserveFile())
+        if not ok or type(raw) ~= 'string' or #raw > 16000 or not owns() then return end
+        local decoded, saved = pcall(HttpService.JSONDecode, HttpService, raw)
+        if not decoded or type(saved) ~= 'table' or saved.gameId ~= 10778033190 or saved.userId ~= LocalPlayer.UserId
+            or type(saved.createdAt) ~= 'number' or os.time() - saved.createdAt < 0 or os.time() - saved.createdAt > 180
+            or type(saved.ids) ~= 'table' or #saved.ids > 6 or not owns() then return end
+        for _, id in ipairs(saved.ids) do if type(id) ~= 'string' or #id > 160 or id == '' then return end end
+        -- This is only a selection proposal from the native portal roster.
+        -- Current-run server snapshots and exact Defense_Posts acknowledgments
+        -- are still required; the file never supplies run or equipped authority.
+        D.reserves = table.clone(saved.ids)
+    end
+    local stationPrefix = {'HUD','DefenseInteraction','DefenseStation','Motion','Body','Content'}
+    local function stationButton(...)
+        local names = table.clone(stationPrefix)
+        for _, name in ipairs({...}) do names[#names + 1] = name end
+        return names
+    end
+    local function promptPosition(prompt)
+        local parent = prompt.Parent
+        if parent and parent:IsA('BasePart') then return parent.Position, parent end
+    end
+    local function usePrompt(prompt, owner)
+        if not owner() or not prompt or not prompt.Enabled then return false end
+        local pos, part = promptPosition(prompt)
+        if not pos then return false end
+        local root = getCharacterRoot()
+        if not root then return false end
+        if (root.Position - pos).Magnitude > math.min(prompt.MaxActivationDistance, 12) then
+            teleportCharacterTo(pos + Vector3.new(0, 2, 0), pos, owner)
+        end
+        if not owner() then return false end
+        return triggerServerProximityPrompt(prompt, part, function()
+            local currentRoot = getCharacterRoot()
+            return owner() and prompt.Parent == part and prompt.Enabled and currentRoot
+                and (currentRoot.Position - pos).Magnitude <= prompt.MaxActivationDistance
+        end)
+    end
+    local function place(c, flow, owns)
+        if not enabled(UI.DefensePlaceToggle) then return true end
+        if not flow.ids then
+            local ids, reason = P.reserveIds(D.reserves, tonumber(value(UI.DefenseReserveA)), tonumber(value(UI.DefenseReserveB)))
+            if not ids then status('Reserves: '..tostring(reason)..'. Disable Auto Place to continue manually.'); return false end
+            flow.ids, flow.lane = ids, string.lower(tostring(value(UI.DefenseLane)))
+            if not table.find({'left','center','right'}, flow.lane) then status('Choose a valid reserve outpost.'); return false end
+        end
+        if P.placed(D.posts, flow.ids, flow.lane) then
+            flow.placementConfirmed = true
+            return true
+        end
+        if flow.placementConfirmed then return true end -- do not redeploy injured guards every combat tick
+        if not owns() then return false end
+        local now = os.clock()
+        if now < (flow.nextPlacementAt or 0) then status('Waiting for reserve placement acknowledgment...'); return false end
+        flow.nextPlacementAt = now + 1.5
+        local position = c.state:GetAttribute('DefensePost_'..flow.lane)
+        if typeof(position) ~= 'Vector3' then status('Waiting for the selected Defense outpost...'); return false end
+        local root = getCharacterRoot()
+        if root and (root.Position - position).Magnitude > 12 then
+            teleportCharacterTo(position + Vector3.new(0, 2, 0), position, owns)
+        end
+        if not owns() then return false end
+        local station = gui({'HUD','DefenseInteraction','DefenseStation'})
+        if not visible(station) then
+            for _, prompt in ipairs(workspace:GetDescendants()) do
+                if prompt:IsA('ProximityPrompt') and prompt.Name == 'ManageGuards' and prompt.Enabled
+                    and prompt.Parent and prompt.Parent.Name == 'DefensePost_'..flow.lane then
+                    usePrompt(prompt, owns)
+                    break
+                end
+            end
+            status('Opening '..flow.lane..' outpost to place reserves...')
+            return false
+        end
+        local title = path(station, {'Motion','Title'})
+        local caption = title and string.lower(title.Text or '') or ''
+        if not caption:find(flow.lane, 1, true) then status('Waiting for the selected outpost menu...'); return false end
+        -- AddGuard opens the incoming picker. Never select an outgoing guard or
+        -- recall a different unit to force capacity; the native menu decides eligibility.
+        local add = stationButton('Guards','AddGuard','HotbarEmptySlot','Button')
+        if buttonReady(gui(add)) then activate(add, owns); return false end
+        if not caption:find('deploy to ',1,true) and not caption:find('move to ',1,true) then
+            status('Waiting for the native incoming reserve picker; no other guard will be replaced.')
+            return false
+        end
+        for _, id in ipairs(flow.ids) do
+            local post = D.posts and D.posts[id]
+            if not post or post.lane ~= flow.lane then
+                local names = stationButton('Guards',id,'Guard','Button')
+                if activate(names, owns) then status('Reserve request sent; waiting for '..id..' at '..flow.lane..'.')
+                else status('Selected reserve unavailable in the native picker; waiting (capacity/combat/rotation).') end
+                return false
+            end
+        end
+        status('Waiting for both selected guards to arrive...')
+        return false
+    end
+    local function boonPriority()
+        local out = {}
+        for item in tostring(value(UI.DefenseBoonPriority) or ''):gmatch('[^,]+') do
+            local id = item:lower():match('^%s*(.-)%s*$')
+            if table.find({'might','fortitude','quickcast','frenzy','finisher','reinforcements'}, id) and not table.find(out,id) then out[#out + 1] = id end
+        end
+        return out
+    end
+    local function boons(c, flow, owns)
+        local current = offer()
+        if not owns() then return false end
+        if flow.pendingBoon then
+            local pending = flow.pendingBoon
+            local count = takenCount(pending.id)
+            if not owns() then return false end
+            if count and pending.before ~= nil and count > pending.before then flow.pendingBoon = nil end
+        end
+        if type(current) ~= 'table' then
+            if flow.pendingBoon then status('Boon request unconfirmed; waiting for the native chosen state.'); return false end
+            return true
+        end
+        if current.runId ~= c.runId or current.wave ~= c.wave then status('Waiting for a matching Defense boon offer...'); return false end
+        if current.chosen then
+            if flow.pendingBoon and (flow.pendingBoon.wave ~= current.wave or flow.pendingBoon.id ~= current.chosen) then
+                status('Native boon choice differs from the requested choice: '..tostring(current.chosen))
+            end
+            flow.pendingBoon = nil
+            status('Defense boon confirmed; waiting for its presentation to close...')
+            return false
+        end
+        if not enabled(UI.DefenseBoonsToggle) then status('Choose a Defense boon in the native menu.'); return false end
+        if flow.pendingBoon then status('Waiting for boon confirmation: '..flow.pendingBoon.id); return false end
+        local id = P.pick(current, boonPriority(), c.runId, c.wave, workspace:GetServerTimeNow())
+        if not id then status('Waiting for an active Defense boon offer...'); return false end
+        local remote = getNetworkRemote('Defense_PickCard')
+        if not owns() or not remote or not remote:IsA('RemoteEvent') then return false end
+        local fresh = offer()
+        if not owns() or fresh ~= current or P.pick(fresh, {id}, c.runId, c.wave, workspace:GetServerTimeNow()) ~= id then return false end
+        local before = takenCount(id)
+        local fire = remote.FireServer
+        if not owns() or not enabled(UI.DefenseBoonsToggle) then return false end
+        local latest = offer()
+        if not owns() or latest ~= current or P.pick(latest,{id},c.runId,c.wave,workspace:GetServerTimeNow()) ~= id then return false end
+        local ok = pcall(fire, remote, current.runId, current.wave, id)
+        if ok and owns() then flow.pendingBoon = {id=id,wave=c.wave,before=before}; status('Boon requested: '..id) end
+        return false
+    end
+    local function enter(generation, flow, owns)
+        local lobby, roster, ready = lobbyData()
+        if not owns() then return false end
+        renderReserves(roster)
+        if lobby and (lobby.gamemodeId ~= 'defense' or lobby.leaderUserId ~= LocalPlayer.UserId
+            or type(lobby.memberUserIds) ~= 'table' or #lobby.memberUserIds ~= 1) then
+            status('Defense entry needs your solo party; leave the current party manually.'); return false
+        end
+        local now = os.clock()
+        if flow.entrySent and now - (flow.entryAt or now) >= 12 and not ready then flow.entrySent = nil end
+        if ready or flow.entrySent then status('Defense entry requested; waiting for the arena...'); return false end
+        if now < (flow.nextEntryAt or 0) then return false end
+        flow.nextEntryAt = now + 3
+        if mode() ~= 'overworld' then status('Return to the overworld to enter Defense.'); return false end
+        local start = {'DefensePage','DefensePageScreen','Content','DefensePage','Window','Content','StartHolder','Start','Button'}
+        if buttonReady(gui(start)) then
+            if enabled(UI.DefensePlaceToggle) then
+                local ids, reason = P.reserveIds(roster, tonumber(value(UI.DefenseReserveA)), tonumber(value(UI.DefenseReserveB)))
+                if not ids then status('Cannot start Defense: '..tostring(reason)); return false end
+                if not saveReserves(roster, owns) then status('Cannot save native reserve IDs for the instance transition; check Wave workspace access.'); return false end
+            end
+            registerPlacementAutoExecute('defense')
+            if not owns() then return false end
+            flow.entrySent = activate(start, owns)
+            if flow.entrySent then flow.entryAt = now end
+            status(flow.entrySent and 'Defense entry requested; waiting for the arena...' or 'Defense Start is unavailable (Wave firesignal required).')
+            return false
+        end
+        if not isInLobbyCity() then
+            local remote = getNetworkRemote(Config.Remotes.OverworldTravel)
+            if not owns() or not remote or not remote:IsA('RemoteFunction') then status('Champion City travel unavailable.'); return false end
+            local ok, cf = pcall(remote.InvokeServer, remote, 'champion_city')
+            if not owns() then return false end
+            if ok and typeof(cf) == 'CFrame' then teleportCharacterTo(cf, nil, owns) end
+            status('Traveling to Champion City for Defense...'); return false
+        end
+        local found
+        for _, candidate in ipairs(workspace:GetDescendants()) do
+            if candidate:IsA('ProximityPrompt') and candidate.Name == 'DefensePrompt' and candidate.Enabled then found = candidate; break end
+        end
+        if not owns() then return false end
+        if found then
+            usePrompt(found, owns)
+            status('Opening the native Defense menu...')
+        else
+            warpToWorldWaypoint('Defense', owns)
+            status('Approaching the Defense portal; waiting for its prompt...')
+        end
+        return false
+    end
+    local function forfeit(c, flow, owns)
+        if not enabled(UI.DefenseForfeitToggle) then return false end
+        local limit = tonumber(value(UI.DefenseForfeitWave))
+        if not limit or limit < 1 or limit % 1 ~= 0 then status('Enter a whole Defense forfeit wave of at least 1.'); return true end
+        if not P.shouldForfeit(c, limit) then return false end
+        local confirm = {'ConfirmationPrompt','ConfirmWindow','Stage','Band','Buttons','Confirm','Button'}
+        if flow.forfeitOpened and visible(gui(confirm)) then
+            local heading = gui({'ConfirmationPrompt','ConfirmWindow','Stage','Band','Heading'})
+            local label = path(gui(confirm), {'ContentFrame','Label'})
+            if not heading or heading.Text ~= 'Forfeit Match?' or not label or label.Text ~= 'Forfeit' then
+                status('Waiting for the native Forfeit dialog; another confirmation is open.')
+                return true
+            end
+            if activate(confirm, function()
+                return owns() and enabled(UI.DefenseForfeitToggle) and heading.Parent
+                    and heading.Text == 'Forfeit Match?' and label.Parent and label.Text == 'Forfeit'
+            end) then
+                -- The one-shot native action owns its transition; persist OFF
+                -- immediately so the recovery bootstrap cannot restart farming.
+                UI.AutoDefenseToggle:SetValue(false)
+                Hub.savePersistentTogglesState()
+                status('Native Forfeit requested; Auto Defense stopped.')
+            else status('Waiting for the native Forfeit confirmation...') end
+        elseif not flow.forfeitOpened then
+            if visible(gui({'ConfirmationPrompt'})) then status('Close the existing confirmation dialog before Defense can forfeit.'); return true end
+            flow.forfeitOpened = activate({'HUD','Left','Buttons','Grid','Forfeit','Button'}, owns)
+            status('Cleared wave '..tostring(c.cleared)..'; requesting native Forfeit...')
+        else status('Waiting for the native Forfeit dialog...') end
+        return true
+    end
+    Hub.captureDefenseFightOwner = function(generation)
+        local c = context()
+        if not P.canFight(c) then return nil end
+        local owns = ownerFor(generation, c, true)
+        return function()
+            local currentOffer = offer()
+            local fresh = context()
+            return owns() and P.canFight(fresh) and not workspace:GetAttribute('RunOver') and not isMatchResultsGuiOpen()
+                and type(currentOffer) ~= 'table'
+                and Hub.rewardContinueClear(owns) == true and owns()
+                and (not enabled(UI.DefensePlaceToggle) or (D.flow and D.flow.placementConfirmed))
+        end
+    end
+    Hub.tickDefenseFlow = function(_, generation)
+        local ownsBase = base(generation)
+        if not ownsBase() then return false end
+        local c = context()
+        local key = c and c.runId or 'entry'
+        if not D.flow or D.flow.generation ~= generation or D.flow.key ~= key then D.flow = {generation=generation,key=key} end
+        local flow = D.flow
+        if mode() ~= 'defense' then return enter(generation, flow, ownsBase) end
+        if not c or not P.context(c) then status('Waiting for native Defense run and wave-clear data...'); return false end
+        local owns = ownerFor(generation, c, true)
+        if not owns() then return false end
+        restoreReserves(owns)
+        if not owns() then return false end
+        renderReserves(D.reserves)
+        if c.status ~= 'ongoing' then
+            if c.status ~= 'defeat' then status('Defense ended: '..tostring(c.status)..'; waiting for the native result.'); return false end
+            local clear, token = Hub.tickRewardContinue(owns)
+            if not owns() then return false end
+            if not clear then status('Continuing native Defense rewards...'); return false end
+            if not enabled(UI.DefenseRetryToggle) then status('Defense defeated; Auto Retry is off.'); return false end
+            if flow.retrySent then
+                status(os.clock() - (flow.retryAt or os.clock()) >= 20
+                    and 'Retry is still unconfirmed. Check the native result menu or restart Auto Defense.'
+                    or 'Retry requested; waiting for a new Defense run...')
+                return false
+            end
+            if activate({'MatchResults','MatchResultsRoot','MatchResults','Window','Content','Body','Actions','retryAction','retry','Button'}, function()
+                return owns() and enabled(UI.DefenseRetryToggle) and Hub.rewardContinueClear(owns,token) == true and owns()
+            end) then
+                flow.retrySent = true
+                flow.retryAt = os.clock()
+                status('Retry requested; waiting for a new Defense run...')
+            else status('Waiting for the native Defense Retry button (Wave firesignal required)...') end
+            return false
+        end
+        if workspace:GetAttribute('RunOver') or isMatchResultsGuiOpen() then status('Waiting for Defense results to settle...'); return false end
+        if forfeit(c, flow, owns) then return false end
+        local clear = Hub.tickRewardContinue(owns)
+        if not owns() then return false end
+        if not clear then status('Continuing native Defense rewards...'); return false end
+        if not boons(c, flow, owns) then return false end
+        if not owns() or not place(c, flow, owns) then return false end
+        if not owns() then return false end
+        if enabled(UI.DefensePlaceToggle) and visible(gui({'HUD','DefenseInteraction','DefenseStation'})) then
+            local position = c.state:GetAttribute('DefensePost_'..tostring(flow.lane))
+            if typeof(position) == 'Vector3' then teleportCharacterTo(position + Vector3.new(30,2,0), position, owns) end
+            status('Reserves confirmed; leaving the outpost menu...')
+            return false
+        end
+        if P.canAdvance(c, workspace:GetServerTimeNow()) and enabled(UI.DefenseNextToggle) then
+            if flow.nextSentWave ~= c.wave or os.clock() - (flow.nextSentAt or os.clock()) >= 3 then
+                if flow.nextSentWave ~= c.wave then flow.nextAttempts = 0 end
+                if (flow.nextAttempts or 0) >= 3 then
+                    status('Next Wave remains unconfirmed. Check the native menu or restart Auto Defense.')
+                    return false
+                end
+                for _, layout in ipairs({'Row','Line'}) do
+                    if activate({'HUD','DefenseGameplayHUD','HeaderFade','Content','Header',layout,'NextWave','Press','Button'}, function()
+                        return owns() and enabled(UI.DefenseNextToggle)
+                            and P.canAdvance(context(),workspace:GetServerTimeNow())
+                    end) then
+                        flow.nextSentWave, flow.nextSentAt = c.wave, os.clock()
+                        flow.nextAttempts = (flow.nextAttempts or 0) + 1
+                        break
+                    end
+                end
+            end
+            status('Wave '..tostring(c.cleared)..' cleared; waiting for the next wave...')
+            return false
+        end
+        if P.canFight(c) then return true end
+        status('Wave '..tostring(c.wave)..' | Cleared '..tostring(c.cleared)..' | Lives '..tostring(c.lives)..'; waiting for the next wave.')
+        return false
+    end
+    Hub.findDefenseGem = function(skipImmune, skipShielded)
+        if mode() ~= 'defense' or not enabled(UI.DefenseGemFirstToggle) then return nil end
+        return findNextEnemy(nil, {'Nearest'}, skipImmune, skipShielded, nil, 'Gem Chest')
+    end
+    Hub.cancelDefenseEntry = function()
+        -- Closing the native page cancels its pending solo auto-ready observer.
+        local generation, activeMode = CombatState.generation, CombatState.activeMode
+        local ui = module({'Client','services','ClientUIService'})
+        if not enabled(UI.AutoDefenseToggle) and CombatState.generation == generation and CombatState.activeMode == activeMode
+            and ui and type(ui.CloseWindow) == 'function' then pcall(ui.CloseWindow, 'DefensePage') end
+    end
+    local inbox = Hub.defenseInbox
+    if inbox and inbox.state == state() and inbox.world == (Hub.worldCacheEpoch or 0) and mode() == 'defense' then
+        if inbox.reserves then D.reservesEvent(inbox.reserves.ids, inbox.reserves.runId) end
+        if inbox.snapshot then D.snapshotEvent(inbox.snapshot) end
+        if inbox.posts then D.postsEvent(inbox.posts) end
+    end
+    Hub.defenseInbox = nil
+end
+-- END v7.8.16 DEFENSE RUNTIME
+
 startCombatLoop = function(mode)
     if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition() end
     if Hub.prepareRaidDowntimeHandoff then Hub.prepareRaidDowntimeHandoff() end
@@ -18868,7 +19494,8 @@ startCombatLoop = function(mode)
     CombatState.engageAttempt, CombatState.autoAttackAttempt = nil, nil
     CombatState.raidObservation = nil
 
-    -- Garante exclusividade mútua entre os 4 modos principais
+    if mode ~= "defense" and UI.AutoDefenseToggle and UI.AutoDefenseToggle.Value then UI.AutoDefenseToggle:SetValue(false) end
+    -- Mutual exclusion between all five combat modes
     if mode ~= "farm" and UI.AutoFarmToggle and UI.AutoFarmToggle.Value then
         UI.AutoFarmToggle:SetValue(false)
     end
@@ -18883,11 +19510,11 @@ startCombatLoop = function(mode)
         UI.AutoTowerToggle:SetValue(false)
     end
 
-    local modeToggle = ({ farm = UI.AutoFarmToggle, boss = UI.AutoBossToggle, raid = UI.AutoRaidToggle, tower = UI.AutoTowerToggle })[mode]
+    local modeToggle = ({ farm = UI.AutoFarmToggle, boss = UI.AutoBossToggle, raid = UI.AutoRaidToggle, tower = UI.AutoTowerToggle, defense = UI.AutoDefenseToggle })[mode]
     if not Hub.isCombatRunCurrent(mode, myGen) or not (modeToggle and modeToggle.Value) then return end
 
     local statusParagraph = ({ farm = UI.farmStatusParagraph, boss = UI.bossStatusParagraph,
-        raid = UI.raidStatusParagraph, tower = UI.towerStatusParagraph })[mode]
+        raid = UI.raidStatusParagraph, tower = UI.towerStatusParagraph, defense = UI.defenseStatusParagraph })[mode]
     setParagraphText(statusParagraph, L("Iniciando combate...", "Starting combat..."))
 
     CombatState.lastTickAt = os.clock()
@@ -18899,7 +19526,7 @@ startCombatLoop = function(mode)
         local retreatRemote = getNetworkRemote(Config.Remotes.RetreatUnits)
 
         if not Hub.isCombatRunCurrent(mode, myGen) or not (modeToggle and modeToggle.Value) then return end
-        if mode ~= "tower" and not (Hub.bossFarmTravelBlocked and Hub.bossFarmTravelBlocked(mode, myGen)) and not (mode == "raid" and Hub.raidDowntimeBlocksRaid and Hub.raidDowntimeBlocksRaid()) and not (mode == "raid" and Hub.raidFarmingTeamRequired and Hub.raidFarmingTeamRequired() and not Hub.isRaidFarmingTeamConfirmedForAction()) and autoAttackRemote and autoAttackRemote:IsA("RemoteEvent") then
+        if mode ~= "tower" and mode ~= "defense" and not (Hub.bossFarmTravelBlocked and Hub.bossFarmTravelBlocked(mode, myGen)) and not (mode == "raid" and Hub.raidDowntimeBlocksRaid and Hub.raidDowntimeBlocksRaid()) and not (mode == "raid" and Hub.raidFarmingTeamRequired and Hub.raidFarmingTeamRequired() and not Hub.isRaidFarmingTeamConfirmedForAction()) and autoAttackRemote and autoAttackRemote:IsA("RemoteEvent") then
             pcall(function() autoAttackRemote:FireServer(true) end)
         end
 
@@ -18921,18 +19548,22 @@ startCombatLoop = function(mode)
             boss = UI.bossStatusParagraph,
             raid = UI.raidStatusParagraph,
             tower = UI.towerStatusParagraph,
+            defense = UI.defenseStatusParagraph,
         })[mode]
         local lastActiveCombatOrProgressAt = os.clock()
         local wasInsideInstance = isInStageInstance() or isInRaidInstance()
         local towerFightOwner = nil
+        local defenseFightOwner = nil
         local function ownsCombatMovement()
             return Hub.isCombatRunCurrent(mode, myGen) and modeToggle.Value
                 and (mode ~= "tower" or (towerFightOwner ~= nil and towerFightOwner()))
+                and (mode ~= "defense" or (defenseFightOwner ~= nil and defenseFightOwner()))
         end
         local function ownsCombatAction()
             return ownsCombatMovement() and (not Hub.farmBossMovementAllowed or Hub.farmBossMovementAllowed(mode, myGen))
                 and (not Hub.safeFarmAllowsAction or Hub.safeFarmAllowsAction("engage", mode, myGen))
                 and (not farmPresentTarget or Hub.isFarmPresentCurrent(farmPresentTarget))
+                and (mode ~= "defense" or isEcsEnemyAliveInCurrentWorld(currentTarget))
         end
 
         while isCurrentHubSessionAlive() and CombatState.activeMode == mode and CombatState.generation == myGen do
@@ -18959,6 +19590,19 @@ startCombatLoop = function(mode)
                 CombatState.selectedEntity, CombatState.selectedPackSource = nil, nil
                 task.wait(0.25)
                 continue
+            end
+
+            if mode == "defense" then
+                defenseFightOwner = nil
+                local ready = Hub.tickDefenseFlow(mode, myGen) == true
+                if not Hub.isCombatRunCurrent(mode, myGen) or not modeToggle.Value then break end
+                if ready then defenseFightOwner = Hub.captureDefenseFightOwner(myGen) end
+                if not ownsCombatMovement() then
+                    currentTarget, lastEngagedPackId = nil, nil
+                    CombatState.selectedEntity, CombatState.selectedPackSource = nil, nil
+                    task.wait(0.25)
+                    continue
+                end
             end
 
             if mode == "tower" then
@@ -19043,7 +19687,7 @@ startCombatLoop = function(mode)
                 pcall(claimWorldDropsIfAny)
             end
 
-            if mode ~= "tower" and Hub.tickCombatRegen(regenState, mode, myGen, currentTarget, statusParagraph) then
+            if mode ~= "tower" and mode ~= "defense" and Hub.tickCombatRegen(regenState, mode, myGen, currentTarget, statusParagraph) then
                 if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition() end
                 lastEngagedPackId = nil
                 lastActiveCombatOrProgressAt = now
@@ -19268,6 +19912,10 @@ startCombatLoop = function(mode)
                     skipImmune = true
                 end
                 targetFilter = nil
+            elseif mode == "defense" then
+                priorityMode = resolveEnglishChoiceList(UI.DefensePriorityDropdown, RAID_PRIORITY_CHOICES)
+                if #priorityMode == 0 then priorityMode = { "Nearest" } end
+                targetFilter = nil
             elseif mode == "tower" then
                 priorityMode = resolveEnglishChoiceList(UI.TowerPriorityDropdown, RAID_PRIORITY_CHOICES)
                 if #priorityMode == 0 then priorityMode = { "Nearest" } end
@@ -19286,7 +19934,10 @@ startCombatLoop = function(mode)
                 local gift = Hub.findFarmPresent(skipImmune, skipShielded)
                 if gift and Hub.isFarmPresentCurrent(gift) then farmPresentTarget = gift end
             end
-            if farmPresentTarget then
+            local defenseGem = mode == "defense" and Hub.findDefenseGem(skipImmune, skipShielded) or nil
+            if defenseGem then
+                currentTarget = defenseGem
+            elseif farmPresentTarget then
                 currentTarget = farmPresentTarget
             elseif targetFilter == false and not (mode == "farm" and Hub.hasFarmTargetOverride and Hub.hasFarmTargetOverride(myGen)) then
                 currentTarget = nil
@@ -19382,6 +20033,7 @@ startCombatLoop = function(mode)
                             local fire = engageRemote.FireServer
                             if not ownsCombatAction() then return false end
                             if farmPresentTarget and (resolvePackServerId(farmPresentTarget) ~= packServerId or not ownsCombatAction()) then return false end
+                            if mode == "defense" and resolvePackServerId(currentTarget) ~= packServerId then return false end
                             fire(engageRemote, packServerId)
                             return true
                         end)
@@ -19430,6 +20082,8 @@ startCombatLoop = function(mode)
                     end
                 elseif mode == "boss" then
                     noTargetMsg = L("Aguardando spawn do Boss na arena...", "Waiting for Boss to spawn in arena...")
+                elseif mode == "defense" then
+                    noTargetMsg = "Waiting for eligible Defense enemies..."
                 elseif raidProgress.status == "no actionable target" then
                     noTargetMsg = L("Sem alvo acionável — estado da Raid ainda não confirmado.", "No actionable target — Raid progress remains unconfirmed.")
                 else
@@ -19457,7 +20111,9 @@ end
 Hub.superviseCombatWorker = function()
     if not Runtime.alive or Hub.isInitializingPreferences or Hub.applyingPreferences or CombatState.intentionalStop then return false end
     local desiredMode = nil
-    if UI.AutoTowerToggle and UI.AutoTowerToggle.Value then
+    if UI.AutoDefenseToggle and UI.AutoDefenseToggle.Value then
+        desiredMode = "defense"
+    elseif UI.AutoTowerToggle and UI.AutoTowerToggle.Value then
         desiredMode = "tower"
     elseif UI.AutoRaidToggle and UI.AutoRaidToggle.Value then
         desiredMode = "raid"
@@ -19470,7 +20126,8 @@ Hub.superviseCombatWorker = function()
 
     local generation, activeMode, worker = CombatState.generation, CombatState.activeMode, CombatState.worker
     local function stillOwnsRecovery()
-        local currentMode = (UI.AutoTowerToggle and UI.AutoTowerToggle.Value and "tower")
+        local currentMode = (UI.AutoDefenseToggle and UI.AutoDefenseToggle.Value and "defense")
+            or (UI.AutoTowerToggle and UI.AutoTowerToggle.Value and "tower")
             or (UI.AutoRaidToggle and UI.AutoRaidToggle.Value and "raid")
             or (UI.AutoBossToggle and UI.AutoBossToggle.Value and "boss")
             or (UI.AutoFarmToggle and UI.AutoFarmToggle.Value and "farm") or nil
@@ -19520,6 +20177,7 @@ Hub.superviseCombatWorker = function()
         boss = UI.bossStatusParagraph,
         raid = UI.raidStatusParagraph,
         tower = UI.towerStatusParagraph,
+        defense = UI.defenseStatusParagraph,
     })[desiredMode]
     setParagraphText(statusParagraph, L("Recuperando motor de combate...", "Recovering combat worker..."))
     startCombatLoop(desiredMode)
@@ -19634,6 +20292,19 @@ UI.AutoTowerToggle:OnChanged(function()
         end
     end
 end)
+
+if UI.AutoDefenseToggle then UI.AutoDefenseToggle:OnChanged(function()
+    if Hub.isInitializingPreferences and not Hub.applyingPreferences then return end
+    Hub.combatControlIntent = Hub.combatControlIntent or {farm=0,boss=0,raid=0,tower=0,defense=0}
+    Hub.combatControlIntent.defense = (Hub.combatControlIntent.defense or 0) + 1
+    if UI.AutoDefenseToggle.Value then
+        startCombatLoop("defense")
+    else
+        stopCombatMode("defense")
+        if Hub.cancelDefenseEntry then Hub.cancelDefenseEntry() end
+        setParagraphText(UI.defenseStatusParagraph, "Auto Defense paused.")
+    end
+end) end
 
 for _, dropdown in ipairs({ UI.SelectedEnemiesDropdown, UI.TargetPriorityDropdown, UI.RaidPriorityDropdown }) do
     dropdown:OnChanged(function() Hub.savePersistentTogglesState() end)
@@ -19757,13 +20428,13 @@ task.spawn(function()
             pcall(claimWorldDropsIfAny)
         end
 
-        if CombatState.activeMode ~= "tower" and not standaloneRegen.retreat and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and not (Hub.raidTeamWantsHoldAttack and Hub.raidTeamWantsHoldAttack()) and (UI.AlwaysAutoAttackToggle and UI.AlwaysAutoAttackToggle.Value) and (now - lastAutoAttackSync) >= Config.AutoAttackSyncInterval then
+        if CombatState.activeMode ~= "tower" and not standaloneRegen.retreat and CombatState.activeMode ~= "defense" and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and not (Hub.raidTeamWantsHoldAttack and Hub.raidTeamWantsHoldAttack()) and (UI.AlwaysAutoAttackToggle and UI.AlwaysAutoAttackToggle.Value) and (now - lastAutoAttackSync) >= Config.AutoAttackSyncInterval then
             lastAutoAttackSync = now
             local aa = getNetworkRemote(Config.Remotes.SetAutoAttack)
             if aa and aa:IsA("RemoteEvent") then
                 pcall(function()
                     local fire = aa.FireServer
-                    if CombatState.activeMode ~= "tower" and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and not (Hub.raidTeamWantsHoldAttack and Hub.raidTeamWantsHoldAttack()) then fire(aa, true) end
+                    if CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and not (Hub.raidTeamWantsHoldAttack and Hub.raidTeamWantsHoldAttack()) then fire(aa, true) end
                 end)
             end
             if UI.OpClientPassUnlockToggle and UI.OpClientPassUnlockToggle.Value then
