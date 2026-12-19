@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16: Auto Defense. Run the entire bundle.
+-- Cosmic Hub v7.8.16 UI fix1: corrected Defense tab title callback. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_ui_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -11599,7 +11599,7 @@ local Tabs = {
     Trait    = addHubTab(T("Traits", "Traits"), "sparkles"),
     Raid     = addHubTab(T("Raids", "Raids"), "shield"),
     Tower    = addHubTab(T("Torre", "Tower"), "layers"),
-    Defense  = addHubTab("Defense", "shield"),
+    Defense  = addHubTab(T("Defesa", "Defense"), "shield"),
     Merchant = addHubTab(T("Mercador", "Merchant"), "shopping-cart"),
     Summons  = addHubTab(T("Invocações", "Summons"), "star"),
     Quests   = addHubTab(T("Missões", "Quests"), "scroll-text"),
