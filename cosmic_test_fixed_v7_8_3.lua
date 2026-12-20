@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Defense controls: boon priorities and Gem Chest Forfeit repeat. Run the entire bundle.
+-- Cosmic Hub v7.8.16 Defense dialog fix1: hidden confirmation-container fix. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_defense_controls_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_defense_dialog_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -19126,6 +19126,7 @@ return P
         while cursor and cursor ~= LocalPlayer do
             if cursor:IsA('GuiObject') and not cursor.Visible then return false end
             if cursor:IsA('LayerCollector') and not cursor.Enabled then return false end
+            if cursor:IsA('CanvasGroup') and cursor.GroupTransparency >= 1 then return false end
             cursor = cursor.Parent
         end
         return cursor == LocalPlayer
@@ -19559,7 +19560,7 @@ return P
                 status('Forfeit requested; waiting to return and enter Defense again...')
             end
         elseif not flow.forfeitOpened then
-            if visible(gui({'ConfirmationPrompt'})) then status('Close the existing confirmation dialog before Defense can forfeit.');return 'wait' end
+            if visible(gui({'ConfirmationPrompt','ConfirmWindow','Stage','Band'})) then status('Close the existing confirmation dialog before Defense can forfeit.');return 'wait' end
             flow.forfeitOpened=activate({'HUD','Left','Buttons','Grid','Forfeit','Button'},readyToLeave)
             status('Gem Chest checks complete; requesting native Forfeit...')
         else status('Waiting for the native Forfeit dialog...') end
