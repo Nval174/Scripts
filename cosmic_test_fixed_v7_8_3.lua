@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Auto Defeat v1: intentional loss and native Retry; includes results/dialog fixes. Run the entire bundle.
+-- Cosmic Hub v7.8.16 Early Waves and Activity Recovery v1. Includes Auto Defeat and results/dialog fixes. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -14,7 +14,7 @@ end
 local previous = env.__COSMIC_HUB_RECOVERY
 if type(previous) == "table" and previous.alive then return previous end
 local Boot = {
-    alive = true, enabled = true, timeout = 180, startedAt = os.clock(),
+    alive = true, enabled = true, supportsActivityRecovery = true, timeout = 180, startedAt = os.clock(),
     phase = "startup", waitStartedAt = os.clock(), connections = {},
     nextAutoAt = 0, status = "Watching initial game loading.",
 }
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_auto_defeat_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_early_wave_watchdog_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -229,8 +229,16 @@ function Boot:failedRequest(request)
     self.nextAutoAt = os.clock() + 30
     self:setStatus("Same-server rejoin failed. No alternate server was requested; retry is available.")
 end
-function Boot:rejoin(reason)
+function Boot:rejoin(reason, activityGuard)
+    if reason ~= "manual" and reason ~= "timeout" and reason ~= "no_progress" then return false end
+    local function activityCurrent()
+        if reason ~= "no_progress" or typeof(activityGuard) ~= "function" then return false end
+        local ok, value = pcall(activityGuard)
+        return ok and value == true and not (self.phase == "transition" and finite(self.waitStartedAt)
+            and os.clock() - self.waitStartedAt < 300)
+    end
     if not self:current() or self.request then return false end
+    if reason == "no_progress" and (os.clock() < self.nextAutoAt or self:awaitingInput() or not activityCurrent()) then return false end
     local player = self:refreshPlayer()
     local place, job = game.PlaceId, game.JobId
     if not player or player.Parent ~= Players or not finite(place) or place <= 0 or type(job) ~= "string" or job == "" then
@@ -242,12 +250,14 @@ function Boot:rejoin(reason)
     local function owns()
         return self:current() and self.request == request and Players.LocalPlayer == player
             and player.Parent == Players and game.PlaceId == place and game.JobId == job
-            and (reason == "manual" or (self.enabled and not self:awaitingInput() and request.waitAt ~= nil
-                and self.waitStartedAt == request.waitAt and self.phase == request.phase
-                and os.clock() - request.waitAt >= self.timeout
-                and (request.phase ~= "startup" or not self:startupReady(player))
-                and (request.phase ~= "data_wait" or self:currentDataWaitGui(player) == request.dataWaitGui)))
+            and (reason == "manual" or (reason == "no_progress" and not self:awaitingInput() and activityCurrent())
+                or (reason == "timeout" and self.enabled and not self:awaitingInput() and request.waitAt ~= nil
+                    and self.waitStartedAt == request.waitAt and self.phase == request.phase
+                    and os.clock() - request.waitAt >= self.timeout
+                    and (request.phase ~= "startup" or not self:startupReady(player))
+                    and (request.phase ~= "data_wait" or self:currentDataWaitGui(player) == request.dataWaitGui)))
     end
+    if reason == "no_progress" then self.nextAutoAt = os.clock() + 30 end
     local preferencesSaved = true
     if self.flush then
         local ok, saved, why = pcall(self.flush)
@@ -263,8 +273,9 @@ function Boot:rejoin(reason)
     if not owns() then if self.request == request then self.request = nil end; return false end
     local continuation = self:armContinuation()
     if not owns() then if self.request == request then self.request = nil end; return false end
-    if reason ~= "manual" and (not self.enabled or not continuation or not self:claimAutomaticAttempt(player)) then
-        self.request = nil; return false
+    if reason ~= "manual" and (not continuation or not self:claimAutomaticAttempt(player)) then
+        if self.request == request then self.request = nil end
+        return false
     end
     if not owns() then if self.request == request then self.request = nil end; return false end
     self:setStatus(continuation and "Rejoining the same server; local restart queued."
@@ -7391,7 +7402,8 @@ Hub.bindNetworkListeners = function()
         Hub.processPlayerStorePayload(arg1, arg2)
     end)
 
-    connectIncoming(Config.Remotes.EntityTookDamage, function(victimId, _, _, attackerId)
+    connectIncoming(Config.Remotes.EntityTookDamage, function(victimId, damage, _, attackerId)
+        if Hub.observeGameplayDamage then pcall(Hub.observeGameplayDamage,victimId,damage,attackerId) end
         if Hub.observeRaidCombatEvent then Hub.observeRaidCombatEvent(victimId, attackerId) end
     end)
 
@@ -7404,6 +7416,7 @@ Hub.bindNetworkListeners = function()
     end)
 
     connectIncoming(Config.Remotes.LobbyStateUpdated, function(payload)
+        if Hub.observeGameplayLobby then pcall(Hub.observeGameplayLobby,payload) end
         raidRuntimeState.lastLobbyAt = os.clock()
         raidRuntimeState.lobbyRevision = (raidRuntimeState.lobbyRevision or 0) + 1
         raidRuntimeState.lobbyWorldEpoch = Hub.worldCacheEpoch or 0
@@ -7489,6 +7502,7 @@ Hub.bindNetworkListeners = function()
             inbox.state, inbox.world = ReplicatedStorage:FindFirstChild("GamemodeState"), Hub.worldCacheEpoch or 0
             Hub.defenseInbox = inbox
         end
+        if Hub.observeGameplaySnapshot then pcall(Hub.observeGameplaySnapshot,payload) end
         if type(payload) == "table" and payload.gamemodeId == "defense" then return end
         if type(payload) == "table" then
             if Hub.isLiveRaidContext() and not Hub.isCompatibleRaidResult(payload) then return end
@@ -7550,6 +7564,7 @@ Hub.bindNetworkListeners = function()
     end)
 
     connectIncoming(Config.Remotes.ResourcesGetShow, function(amounts, metadata)
+        if Hub.observeGameplayReward then pcall(Hub.observeGameplayReward,amounts) end
         if Hub.observeNativeChestReward then Hub.observeNativeChestReward(amounts, metadata) end
         Hub.observeResourcePopup()
         if isInstantTransitionEnabled() then
@@ -10104,6 +10119,7 @@ local function performBannerSummon(bannerEntry, exactCount, boosterMode, stillCu
     local diagnosticOk,diagnosticEntry=pcall(Hub.recordSummonOutcome,diagnosticContext,ok,res)
     if not diagnosticOk then diagnosticEntry=nil end
     if not stillCurrent() then return nil end
+    if Hub.observeGameplayOperation then pcall(Hub.observeGameplayOperation,"summon",ok,res) end
 
     if summonRuntimeState.skipCutsceneActive then
         task.defer(function()
@@ -11151,7 +11167,7 @@ end
 
 Hub.settingsActivationReady = function(id)
     if id == "AutoDefense" then
-        for _, key in ipairs({"DefenseTargetPriority","DefenseGemFirst","DefenseAutoNext","DefenseAutoRetry","DefenseAutoPlace",
+        for _, key in ipairs({"DefenseTargetPriority","DefenseGemFirst","DefenseAutoNext","DefenseEarlyNext","DefenseAutoRetry","DefenseAutoPlace",
             "DefenseReserveA","DefenseReserveB","DefenseReserveLane","DefenseAutoBoons","DefenseBoonPriority","DefenseBoonCardSelect","DefenseAutoForfeit","DefenseForfeitWave","DefenseAutoDefeat","DefenseDefeatWave"}) do
             if Hub.pendingSettingsControls[key] then return false end
         end
@@ -12224,6 +12240,9 @@ UI.DefenseGemFirstToggle = addHubControl(Tabs.Defense, 'AddToggle', 'DefenseGemF
 })
 UI.DefenseNextToggle = addHubControl(Tabs.Defense, 'AddToggle', 'DefenseAutoNext', {
     Title = 'Auto Next Wave', Description = 'Wait for the server to confirm the current wave is cleared.', Default = true,
+})
+UI.DefenseEarlyNextToggle = addHubControl(Tabs.Defense, 'AddToggle', 'DefenseEarlyNext', {
+    Title = 'Start Next Wave Early', Description = 'Use native availability to overlap ordinary waves. Boss waves wait for a confirmed clear.', Default = false,
 })
 UI.DefenseRetryToggle = addHubControl(Tabs.Defense, 'AddToggle', 'DefenseAutoRetry', {
     Title = 'Auto Retry After Defeat', Default = true,
@@ -13680,6 +13699,7 @@ local function buildTraitTab()
             updateTraitStatusParagraph(L("Aguardando a resposta do giro.", "Waiting for the trait roll response."))
             local ok, res = pcall(rerollRemote.InvokeServer, rerollRemote, uid, slot)
             local current = stillCurrent()
+            if current and Hub.observeGameplayOperation then pcall(Hub.observeGameplayOperation,"trait",ok,res) end
             local success = ok and type(res) == "table" and res.success == true
             local hasTrait = success and type(res.traitId) == "string" and res.traitId ~= ""
             local stillOwned = Runtime.alive and isKnownTraitChampion(uid)
@@ -15208,6 +15228,7 @@ Hub.buyFromMerchant = function(merchantId, qty, stillCurrent)
         setParagraphText(UI.merchantStatusParagraph, L("Aguardando a resposta da compra.", "Waiting for the purchase response."))
         local ok, res = pcall(rem.InvokeServer, rem, merchantId, offer, qty)
         if not stillCurrent() then break end
+        if Hub.observeGameplayOperation then pcall(Hub.observeGameplayOperation,"merchant",ok,res) end
         if ok and (res == true or (type(res) == "table" and res.success == true)) then
             accepted = accepted + 1
         end
@@ -16635,7 +16656,7 @@ Hub.suiteStep = function(key, fn)
     local interval = key == "rewards" and Config.SuiteIntervals.Rewards
         or key == "merchants" and Config.SuiteIntervals.Merchants or Config.SuiteIntervals.Quests
     if schedule then schedule.nextAt = startedAt + interval end
-    local owner = { startedAt = startedAt }
+    local owner = { startedAt = startedAt, key = key, schedule = schedule }
     Hub.Suite.busy[key] = owner
     local function current()
         if not isCurrentHubSessionAlive() then return false end
@@ -16651,6 +16672,7 @@ Hub.suiteStep = function(key, fn)
         if Hub.Suite.busy[key] == owner then Hub.Suite.busy[key] = nil end
         if not current() then return end
         if not ok then Hub.Suite.lastError = tostring(result) end
+        if key == "rewards" and ok and type(result) == "number" and result > 0 and Hub.noteGameplayProgress then pcall(Hub.noteGameplayProgress,"reward") end
         if key == "merchants" and schedule then
             -- nil is blocked/unknown, not evidence of an accepted or rejected offer.
             if ok and type(result) == "number" then
@@ -16706,6 +16728,7 @@ Hub.refreshSuiteLoop = function()
                         milestones = claimed or 0
                     end
                     if current() and (accepted + dailies + quests + milestones) > 0 then
+                        if Hub.noteGameplayProgress then pcall(Hub.noteGameplayProgress,"quest") end
                         questState.lastActionSummary = string.format(
                             L("Dailies: +%d | Milestones: +%d | Quests: +%d | Aceitas: +%d",
                               "Dailies: +%d | Milestones: +%d | Quests: +%d | Accepted: +%d"),
@@ -17324,6 +17347,338 @@ Hub.prepareRejoinPreferences = function()
     return false, "pending"
 end
 -- END v7.6.1 REJOIN SAVE DRAIN
+-- BEGIN ACTIVITY WATCHDOG
+do
+    local Policy = (function()
+-- Pure policy: callers supply only validated work intent and observed progress.
+local M={}
+M.__index=M
+local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
+local function identity(s)
+ return s and s.player~=nil and finite(s.place)and s.place>0 and type(s.job)=='string'and s.job~=''
+end
+local function held(s)return type(s.hold)=='string'and s.hold~=''end
+local function revision(s)return finite(s.revision)and s.revision or nil end
+function M.new()
+ return setmetatable({enabled=false,epoch=0,timeout=300},M)
+end
+function M:disarm()
+ if self.armed then self.epoch+=1 end
+ self.armed=false;self.lastProgressAt=nil;self.lastClock=nil;self.revision=nil
+end
+function M:configure(enabled)
+ enabled=enabled==true
+ if enabled~=self.enabled then self.enabled=enabled;self.epoch+=1;self:disarm()end
+end
+function M:baseline(now,s)
+ self.epoch+=1;self.armed=true;self.lastProgressAt=now;self.lastClock=now
+ self.player,self.place,self.job,self.scope=s.player,s.place,s.job,s.scope
+ self.revision=revision(s)
+end
+function M:step(now,s)
+ if not self.enabled then self:disarm();return{action='disabled'}end
+ if not finite(now)then return{action='unknown_clock'}end
+ if type(s)~='table'then self:disarm();return{action='unknown_intent'}end
+ if s.requested~=true then
+  self:disarm();return{action=s.requested==false and'idle'or'unknown_intent'}
+ end
+ if not identity(s)then self:disarm();return{action='unknown_server'}end
+ if held(s)then self:disarm();return{action='held',reason=s.hold}end
+ if not self.armed or self.player~=s.player or self.place~=s.place or self.job~=s.job or self.scope~=s.scope
+  or (self.lastClock and now<self.lastClock)or self.revision~=revision(s)then
+  self:baseline(now,s)
+ end
+ self.lastClock=now
+ local elapsed=math.max(0,now-self.lastProgressAt)
+ if finite(s.transitionUntil) and now<s.transitionUntil then
+  return{action='held',reason='native_transition',token=self.epoch,elapsed=elapsed}
+ end
+ return{action=elapsed>=self.timeout and'rejoin'or'watching',token=self.epoch,elapsed=elapsed,
+  remaining=math.max(0,self.timeout-elapsed),observable=s.observable==true,reason='no_progress_observed'}
+end
+function M:current(token,now,s)
+ return self.enabled and self.armed and token==self.epoch and finite(now)and type(s)=='table'
+  and s.requested==true and not held(s)and identity(s)and self.player==s.player and self.place==s.place
+  and (not finite(s.transitionUntil) or now>=s.transitionUntil)
+  and self.job==s.job and self.scope==s.scope and self.revision==revision(s)
+  and now>=self.lastProgressAt and now-self.lastProgressAt>=self.timeout
+end
+return M
+
+    end)()
+    local W = {policy=Policy.new(),revision=0,nextAttemptAt=0,refusals={},snapshots={},observed={}}
+    Runtime.activityWatchdog = W
+    local function finite(n)return type(n)=='number' and n==n and n>-math.huge and n<math.huge end
+    local function enabled(c)return c and c.Value==true end
+    local function alive()return Runtime.alive and isCurrentHubSessionAlive()end
+    local function selected(id,control)
+        for _,pending in ipairs({Hub.pendingSettingsControls or {},Hub.pendingSettingsActivations or {}})do
+            local p=pending[id]
+            if type(p)=='table' and p.kind=='AddToggle' and type(p.value)=='boolean' then return p.value end
+        end
+        if control and type(control.Value)=='boolean' then return control.Value end
+        return nil
+    end
+    local jobs={
+        {'farm','Auto Click','AutoFarmToggle'},{'boss','AutoBoss','AutoBossToggle'},
+        {'raid','AutoRaidMain','AutoRaidToggle'},{'tower','AutoTower','AutoTowerToggle'},
+        {'defense','AutoDefense','AutoDefenseToggle'},{'summon','AutoSummonContinuousToggle','AutoSummonToggle'},
+        {'trait','AutoTraitRoll'},{'merchant','AutoBuyMerchants','AutoBuyMerchantsToggle'},
+        {'raid','AutoEnterRaidPortal','AutoEnterRaidToggle'},{'boss','AutoEnterBossGate','AutoEnterBossGateToggle'},
+        {'boss_watch','FarmBossWatch','FarmBossWatchToggle'},
+    }
+    local function intent()
+        local active,unknown={},false
+        for _,j in ipairs(jobs)do
+            local r=Hub.settingsControls and Hub.settingsControls[j[2]]
+            local v=selected(j[2],j[3] and UI[j[3]] or (r and r.control))
+            if v==true then active[j[1]]=true elseif v==nil then unknown=true end
+        end
+        local scopeJobs={};for key in pairs(active)do scopeJobs[key]=true end
+        local suite=Hub.Suite
+        local function outstanding(key)
+            local owner=suite and suite.busy and suite.busy[key]
+            local schedule=suite and suite.schedules and suite.schedules[key]
+            return type(owner)=='table' and owner.key==key and finite(owner.startedAt)
+                and type(schedule)=='table' and owner.schedule==schedule
+        end
+        local quests=selected('AutoCollectAllQuests',UI.AutoCollectAllQuestsToggle)==true
+            or selected('AutoAcceptAllQuests',UI.AutoAcceptAllQuestsToggle)==true
+        local rewards=selected('AutoClaimRewards',UI.AutoClaimRewardsToggle)==true
+        -- Configured utility scope stays stable across empty polls and unrelated
+        -- locks. Only the matching current suite owner makes it outstanding work.
+        if quests then scopeJobs.quest=true;if outstanding('questClaims')then active.quest=true end end
+        if rewards then scopeJobs.reward=true;if outstanding('rewards')then active.reward=true end end
+        local list={};for key in pairs(scopeJobs)do list[#list+1]=key end;table.sort(list)
+        local requested=nil
+        if next(active)~=nil then requested=true elseif not unknown then requested=false end
+        return requested,active,
+            table.concat(list,',')..':'..tostring(Hub.autoSettingsRevision or 0)
+    end
+    local knownProgress={damage=true,snapshot=true,world=true,ready=true,summon=true,trait=true,merchant=true,reward=true,quest=true,transition=true}
+    Hub.noteGameplayProgress=function(kind)
+        if not alive() or not enabled(UI.ActivityRecoveryToggle) or not knownProgress[kind] then return end
+        W.revision+=1;W.lastProgressAt=os.clock();W.lastKind=kind
+    end
+    local function confirmedChampion(ent)
+        local mine=nil
+        if Hub.getLocalPlayerEcsEntity then local ok,result=pcall(Hub.getLocalPlayerEcsEntity);if ok then mine=result end end
+        if mine~=nil and Components and Components.OwnedBy and ecsWorld then
+            for _,withIndex in ipairs({true,false})do
+                local ok,owner=pcall(function()
+                    if withIndex then return ecsWorld:target(ent,Components.OwnedBy,0)end
+                    return ecsWorld:target(ent,Components.OwnedBy)
+                end)
+                if ok and owner~=nil then return owner==mine end
+            end
+            local ok,owner=pcall(ecsGet,ent,Components.OwnedBy)
+            if ok and owner~=nil then return owner==mine end
+        end
+        local ok,uid=pcall(function()return Components and Components.ChampionUID and ecsGet(ent,Components.ChampionUID)end)
+        return ok and type(uid)=='string' and liveStoreState and liveStoreState.knownChampionUIDs
+            and liveStoreState.knownChampionUIDs[uid]==true
+    end
+    Hub.observeGameplayDamage=function(victim,damage,attacker)
+        if not alive() or not enabled(UI.ActivityRecoveryToggle) or not finite(damage) or damage<=0 then return end
+        if victim==nil and attacker==nil then return end
+        local ok,team=pcall(getOwnedChampions)
+        if not ok or type(team)~='table' then return end
+        for _,champion in ipairs(team)do
+            if type(champion)=='table' and champion.ent~=nil then
+                local got,id=pcall(getServerEntityId,champion.ent)
+                if got and id~=nil and (id==victim or id==attacker) and confirmedChampion(champion.ent)then Hub.noteGameplayProgress('damage');return end
+            end
+        end
+    end
+    Hub.observeGameplayOperation=function(kind,transport,result)
+        if not alive() or not enabled(UI.ActivityRecoveryToggle) or transport~=true
+            or (kind~='summon' and kind~='trait' and kind~='merchant' and kind~='quest')then return end
+        local success=result==true or (type(result)=='table' and (result.success==true
+            or (kind=='summon' and result.success~=false and type(result.results)=='table' and next(result.results)~=nil)))
+        if success then W.refusals[kind]=nil;Hub.noteGameplayProgress(kind)
+        elseif result==false or (type(result)=='table' and result.success==false)then
+            W.refusals[kind]={scope=Hub.autoSettingsRevision or 0,player=LocalPlayer,place=game.PlaceId,job=game.JobId}
+        end
+    end
+    Hub.observeGameplayReward=function(amounts)
+        if type(amounts)~='table' then return end
+        -- This is evidence of a native presentation, not proof of payment.
+        if next(amounts)~=nil then Hub.noteGameplayProgress('reward')end
+    end
+    Hub.observeGameplayLobby=function(payload)
+        W.party=nil
+        if type(payload)~='table' or type(payload.memberUserIds)~='table' or payload.active==false
+            or payload.closed==true or payload.disbanded==true then return end
+        local member=false
+        for _,id in ipairs(payload.memberUserIds)do if id==LocalPlayer.UserId then member=true end end
+        if member and #payload.memberUserIds>1 and payload.state=='selecting' then
+            W.party={id=payload.id,world=Hub.worldCacheEpoch or 0,place=game.PlaceId,job=game.JobId}
+        end
+    end
+    Hub.observeGameplaySnapshot=function(payload)
+        if not alive() or not enabled(UI.ActivityRecoveryToggle) or type(payload)~='table' or payload.runId==nil then return end
+        local gs=ReplicatedStorage:FindFirstChild('GamemodeState')
+        if not gs or payload.gamemodeId~=workspace:GetAttribute('GamemodeId')
+            or payload.activityId~=gs:GetAttribute('ActivityId')then return end
+        if payload.gamemodeId=='defense' then
+            local d=Hub.Defense
+            if not d or (d.runRetired and d.runRetired(payload.runId)) or d.state~=gs
+                or d.world~=(Hub.worldCacheEpoch or 0) or d.runId~=payload.runId or d.snapshot~=payload then return end
+        end
+        local fields={tostring(payload.runId),tostring(payload.status)}
+        local stats=type(payload.stats)=='table' and payload.stats or {}
+        for _,key in ipairs({'damageDealt','damageTaken','enemiesDefeated','healingDone','wavesCleared'})do
+            local value=stats[key];fields[#fields+1]=finite(value) and tostring(value) or '?'
+        end
+        local signature=table.concat(fields,'|')
+        W.terminal={state=gs,world=Hub.worldCacheEpoch or 0,gm=payload.gamemodeId,status=payload.status}
+        local context=tostring(gs)..':'..tostring(Hub.worldCacheEpoch or 0)..':'..tostring(payload.gamemodeId)
+        if W.snapshotContext~=context or W.snapshotSignature~=signature then
+            W.snapshotContext,W.snapshotSignature=context,signature;Hub.noteGameplayProgress('snapshot')
+        end
+    end
+    local function bossCooldown()
+        local values=UI.FarmBossTargetsDropdown and UI.FarmBossTargetsDropdown.Value
+        local catalog=Hub.farmCatalog and Hub.farmCatalog.bossByLabel
+        if type(values)~='table' or type(catalog)~='table' then return false end
+        local ok,now=pcall(workspace.GetServerTimeNow,workspace)
+        if not ok or not finite(now)then return false end
+        local count=0
+        for label,on in pairs(values)do
+            if on==true then
+                count+=1
+                local boss=catalog[label];local observation=boss and Hub.farmBossObservations and Hub.farmBossObservations[boss.key]
+                if not observation or not finite(observation.deadline) or observation.deadline<=now then return false end
+            end
+        end
+        return count>0
+    end
+    local function hold(active,gs,gm)
+        local recovery=Hub.sessionRecovery
+        if recovery and recovery.awaitingInput and recovery:awaitingInput()then return 'input_required' end
+        local heldJobs={}
+        local d=Hub.Defense
+        if active.defense and gm=='defense' and d then
+            local intentional=d.intentionalLoss and d.intentionalLoss()==true
+            local matching=d.state==gs and d.world==(Hub.worldCacheEpoch or 0) and d.snapshot and d.runId~=nil
+                and d.snapshot.runId==d.runId and d.snapshot.gamemodeId=='defense'
+            if matching and intentional and d.snapshot.status=='ongoing' then heldJobs.defense='intentional_defeat'
+            elseif matching and not intentional and UI.DefenseRetryToggle and UI.DefenseRetryToggle.Value==false
+                and d.snapshot.status=='defeat' then heldJobs.defense='natural_retry_off'
+            elseif d.activityHold then heldJobs.defense=d.activityHold() end
+        end
+        if active.raid and (gm=='overworld' or gm=='lobby') and Hub.readRaidRunBudget then
+            local ok,budget=pcall(Hub.readRaidRunBudget)
+            if ok and type(budget)=='table' and budget.unlimited==false and finite(budget.max) and budget.max>0
+                and finite(budget.remaining) and budget.remaining<=0 then
+                if UI.RaidDowntimeFarmToggle and UI.RaidDowntimeFarmToggle.Value==false then heldJobs.raid='raid_budget' end
+                local flow=Hub.raidDowntimeFlow
+                if flow and flow.generation==CombatState.generation and flow.spotRevision==(Hub.raidFarmSpotRevision or 0)
+                    and (flow.phase=='no_spot' or flow.phase=='watch_idle')then heldJobs.raid='raid_downtime' end
+            end
+        end
+        local terminal=W.terminal
+        if terminal and terminal.state==gs and terminal.world==(Hub.worldCacheEpoch or 0) and terminal.gm==gm
+            and (terminal.status=='victory' or terminal.status=='defeat')then
+            local replay=gm=='raid' and UI.AutoReplayRaidToggle or gm=='boss' and UI.AutoReplayBossToggle
+            local back=gm=='raid' and UI.AutoReturnLobbyRaidToggle or gm=='boss' and UI.AutoReturnLobbyBossToggle
+            if active[gm] and replay and replay.Value==false and back and back.Value==false then heldJobs[gm]='result_actions_off' end
+        end
+        if active.boss_watch and bossCooldown()then heldJobs.boss_watch='boss_cooldown' end
+        local party=W.party
+        if (gm=='overworld' or gm=='lobby') and party and party.place==game.PlaceId and party.job==game.JobId
+            and party.world==(Hub.worldCacheEpoch or 0) and raidRuntimeState.inLobby and raidRuntimeState.lobbyId==party.id
+            and raidRuntimeState.lobbyState=='selecting' then
+            for _,key in ipairs({'raid','boss','tower','defense'})do if active[key] then heldJobs[key]='party_selection' end end
+        end
+        local safe=Hub.safeFarmState
+        if (active.farm or active.boss_watch or (active.raid and Hub.raidDowntimeFlow)) and enabled(UI.SafeFarmToggle)
+            and safe and safe.generation==CombatState.generation and safe.epoch==(Hub.worldCacheEpoch or 0)
+            and safe.reason=='nearby player' and finite(safe.untilClear) and safe.untilClear>os.clock()then
+            for _,key in ipairs({'farm','boss_watch','raid'})do if active[key]then heldJobs[key]='safe_farm_player' end end
+        end
+        local reason,count=nil,0
+        for key in pairs(active)do
+            local jobHold=heldJobs[key]
+            if type(jobHold)~='string' or jobHold=='' then return nil end
+            count+=1;reason=reason and (reason==jobHold and reason or 'intentional_jobs_held') or jobHold
+        end
+        return count>0 and reason or nil
+    end
+    Hub.activityWatchdogSnapshot=function()
+        local requested,active,scope=intent()
+        local gs=ReplicatedStorage:FindFirstChild('GamemodeState')
+        local gm=workspace:GetAttribute('GamemodeId')
+        local recovery=Hub.sessionRecovery
+        local transitionAt=nil
+        if recovery and recovery.phase=='transition' and finite(recovery.waitStartedAt)then transitionAt=recovery.waitStartedAt
+        elseif raidRuntimeState.transitioning==true and finite(raidRuntimeState.transitionStartedAt)then transitionAt=raidRuntimeState.transitionStartedAt end
+        if transitionAt~=nil and transitionAt>os.clock()then transitionAt=nil end
+        if W.transitionAt~=transitionAt then
+            if W.transitionAt~=nil or transitionAt~=nil then Hub.noteGameplayProgress('transition')end
+            W.transitionAt=transitionAt
+        end
+        local values={gm=gm,map=workspace:GetAttribute('MapId'),state=gs,world=Hub.worldCacheEpoch}
+        if gs then for _,key in ipairs({'ActivityId','CurrentArena','CurrentWave','WaveNumber','DefenseLives'})do values[key]=gs:GetAttribute(key)end end
+        for key,value in pairs(values)do
+            if value~=nil then
+                if W.observed[key]~=nil and W.observed[key]~=value then Hub.noteGameplayProgress('world')end
+                W.observed[key]=value
+            end
+        end
+        local ready=Runtime.dataReadiness
+        local observable=type(ready)=='table' and ready.player==LocalPlayer and ready.placeId==game.PlaceId
+            and ready.jobId==game.JobId and finite(ready.fullStoreAppliedAt)
+        if observable and W.wasObservable==false then Hub.noteGameplayProgress('ready')end
+        W.wasObservable=observable==true
+        return {requested=requested,scope=scope,revision=W.revision,player=LocalPlayer,place=game.PlaceId,
+            job=game.JobId,observable=observable==true,hold=hold(active,gs,gm),transitionUntil=transitionAt and transitionAt+300 or nil}
+    end
+    Hub.tickActivityWatchdog=function()
+        W.policy:configure(alive() and enabled(UI.ActivityRecoveryToggle))
+        local now=os.clock()
+        local decision=W.policy:step(now,Hub.activityWatchdogSnapshot());W.decision=decision
+        local text='Disabled.'
+        if decision.action=='watching' or decision.action=='rejoin' then
+            text=string.format('No observed progress for %ds / 300s. Last: %s. %s',math.floor(decision.elapsed),W.lastKind or 'none observed',decision.observable and 'Game data observed.' or 'Game data readiness unknown.')
+        elseif decision.action=='held' then text='Intentional wait: '..decision.reason
+        elseif decision.action=='idle' then text='No gameplay automation requested.'
+        elseif decision.action~='disabled' then text='Waiting for readable automation/server identity.' end
+        setParagraphText(UI.ActivityRecoveryStatusParagraph,text)
+        local boot=Hub.sessionRecovery
+        if decision.action~='rejoin' or W.pending or not boot or boot.request or now<(boot.nextAutoAt or 0) or now<W.nextAttemptAt then return decision end
+        if boot.supportsActivityRecovery~=true then setParagraphText(UI.ActivityRecoveryStatusParagraph,'Run the complete current bundle to enable automatic recovery.');return decision end
+        local token=decision.token
+        local function stillCurrent()
+            return alive() and enabled(UI.ActivityRecoveryToggle)
+                and W.policy:current(token,os.clock(),Hub.activityWatchdogSnapshot())
+        end
+        W.pending=true;W.nextAttemptAt=now+30
+        task.spawn(function()
+            if stillCurrent()then pcall(boot.rejoin,boot,'no_progress',stillCurrent)end
+            W.pending=false
+        end)
+        return decision
+    end
+    Hub.syncActivityWatchdogSettings=function()
+        if Hub.isInitializingPreferences then return end
+        W.policy:configure(alive() and enabled(UI.ActivityRecoveryToggle))
+        if not Runtime.ready or W.worker or not alive()then return end
+        W.worker=task.spawn(function()
+            while alive()do
+                local ok,err=pcall(Hub.tickActivityWatchdog)
+                if not ok then
+                    W.readErrors=(W.readErrors or 0)+1;W.policy:disarm()
+                    setParagraphText(UI.ActivityRecoveryStatusParagraph,'Activity state unreadable; recovery decision paused.')
+                end
+                task.wait(1)
+            end
+            W.policy:disarm()
+        end)
+    end
+end
+-- END ACTIVITY WATCHDOG
+
 Hub.syncRecoverySettings = function()
     if Hub.isInitializingPreferences or not Hub.sessionRecovery then return end
     local enabled = UI.AutoRejoinStalledLoadToggle and UI.AutoRejoinStalledLoadToggle.Value == true
@@ -17354,6 +17709,14 @@ Hub.buildRecoverySettings = function()
         Default = Hub.sessionRecovery and Hub.sessionRecovery.timeout or 180,
         Min = 60, Max = 600, Rounding = 0,
     })
+    UI.ActivityRecoveryToggle = addHubControl(Tabs.Settings, "AddToggle", "AutoRejoinNoProgress", {
+        Title = "Auto Rejoin After 5 Minutes Without Progress", Default = false,
+        Description = "Same server only, while gameplay automation is requested. Intentional waits are excluded.",
+    })
+    UI.ActivityRecoveryStatusParagraph = addHubControl(Tabs.Settings, "AddParagraph", {
+        Title = "Activity Recovery", Content = "Disabled.",
+    })
+    UI.ActivityRecoveryToggle:OnChanged(Hub.syncActivityWatchdogSettings)
     UI.AutoRejoinStalledLoadToggle:OnChanged(Hub.syncRecoverySettings)
     UI.RejoinLoadTimeoutSlider:OnChanged(Hub.syncRecoverySettings)
 end
@@ -19123,6 +19486,10 @@ function P.canAdvance(c, now)
     return P.context(c) and c.status == 'ongoing' and type(c.lives) == 'number' and c.lives > 0
         and c.cleared >= c.wave and type(c.nextAt) == 'number' and now >= c.nextAt
 end
+function P.canStartEarly(c, now)
+    return P.context(c) and c.status == 'ongoing' and type(c.lives) == 'number' and c.lives > 0
+        and c.wave % 5 ~= 0 and c.cleared < c.wave and type(c.nextAt) == 'number' and now >= c.nextAt
+end
 function P.shouldForfeit(c, limit)
     return P.context(c) and c.status == 'ongoing' and type(limit) == 'number' and limit >= 1
         and limit % 1 == 0 and type(c.lives) == 'number' and c.lives > 0 and c.wave >= limit
@@ -19200,7 +19567,9 @@ return P
     local function offer()
         local f = fusion()
         local globals = module({'Client','services','ClientUIService','UIGlobals'})
-        if not f or not globals or not globals.DefenseOffer then return nil end
+        if not f or not globals or not globals.DefenseOffer then D.offerObservation=nil;return nil end
+        local previous=D.offerObservation
+        if not previous or previous.fusion~=f or previous.source~=globals.DefenseOffer then D.offerObservation={fusion=f,source=globals.DefenseOffer} end
         local ok, result = pcall(f.peek, globals.DefenseOffer)
         return ok and result or nil
     end
@@ -19381,7 +19750,12 @@ return P
         return Hub.getDefenseBoonPriority()
     end
     local function boons(c, flow, owns)
+        D.manualChoice=nil
         local current = offer()
+        local function manualChoice(autoOff)
+            D.manualChoice={state=c.state,world=c.world,epoch=c.epoch,runId=c.runId,wave=c.wave,
+                settingsRevision=Hub.autoSettingsRevision or 0,offer=current,observation=D.offerObservation,autoOff=autoOff}
+        end
         if not owns() then return false end
         if flow.pendingBoon then
             local pending = flow.pendingBoon
@@ -19402,7 +19776,7 @@ return P
             status('Defense boon confirmed; waiting for its presentation to close...')
             return false
         end
-        if not enabled(UI.DefenseBoonsToggle) then status('Choose a Defense boon in the native menu.'); return false end
+        if not enabled(UI.DefenseBoonsToggle) then manualChoice(true);status('Choose a Defense boon in the native menu.'); return false end
         if flow.pendingBoon then status('Waiting for boon confirmation: '..flow.pendingBoon.id); return false end
         local priority = boonPriority()
         local function priorityCurrent()
@@ -19411,10 +19785,10 @@ return P
             for i,id in ipairs(priority) do if latest[i] ~= id then return false end end
             return true
         end
-        if #priority == 0 then status('Select Defense boons above or choose one manually.'); return false end
+        if #priority == 0 then manualChoice(false);status('Select Defense boons above or choose one manually.'); return false end
         local id = P.pick(current, priority, c.runId, c.wave, workspace:GetServerTimeNow())
         if id and not table.find(priority,id) then id = nil end
-        if not id then status('No selected Defense boon is offered; waiting for a manual choice.'); return false end
+        if not id then manualChoice(false);status('No selected Defense boon is offered; waiting for a manual choice.'); return false end
         local remote = getNetworkRemote('Defense_PickCard')
         if not owns() or not remote or not remote:IsA('RemoteEvent') then return false end
         local fresh = offer()
@@ -19689,6 +20063,30 @@ return P
                 and (not enabled(UI.DefensePlaceToggle) or (D.flow and D.flow.placementConfirmed))
         end
     end
+    -- Pure cached observations only: the independent watchdog never requires UI
+    -- modules. Boon cells are captured by the existing gameplay worker.
+    D.activityHold = function()
+        local c=context()
+        local flow=D.flow
+        if not enabled(UI.AutoDefenseToggle) or not c or not P.context(c) or c.status~='ongoing'
+            or not flow or not Hub.isCombatRunCurrent('defense',flow.generation) then return nil end
+        if Hub.defenseGemOnly and Hub.defenseGemOnly()then return nil end
+        if UI.DefenseNextToggle and UI.DefenseNextToggle.Value==false and c.cleared>=c.wave then return 'manual_next_wave' end
+        local m=D.manualChoice
+        if not m or m.state~=c.state or m.world~=c.world or m.epoch~=c.epoch or m.runId~=c.runId or m.wave~=c.wave
+            or m.settingsRevision~=(Hub.autoSettingsRevision or 0) or m.observation~=D.offerObservation then return nil end
+        if m.autoOff and enabled(UI.DefenseBoonsToggle) then return nil end
+        local observation=m.observation
+        if not observation then return nil end
+        local ok,current=pcall(observation.fusion.peek,observation.source)
+        local timeOk,now=pcall(workspace.GetServerTimeNow,workspace)
+        if not ok or current~=m.offer or type(current)~='table' or current.chosen or current.runId~=c.runId
+            or current.wave~=c.wave or not timeOk or type(now)~='number' or type(current.endsAt)~='number'
+            or now~=now or now<=-math.huge or now>=math.huge or current.endsAt~=current.endsAt
+            or current.endsAt>=math.huge or now>=current.endsAt then return nil end
+        return 'manual_boon'
+    end
+
     Hub.tickDefenseFlow = function(_, generation)
         local ownsBase = base(generation)
         if not ownsBase() then return false end
@@ -19759,17 +20157,20 @@ return P
             return false
         end
         if harvestAction == 'fight' then return true end
-        if P.canAdvance(c, workspace:GetServerTimeNow()) and enabled(UI.DefenseNextToggle) then
+        local early = enabled(UI.DefenseEarlyNextToggle) and P.canStartEarly(c,workspace:GetServerTimeNow())
+        if (early or P.canAdvance(c,workspace:GetServerTimeNow())) and enabled(UI.DefenseNextToggle) then
             if flow.nextSentWave ~= c.wave or os.clock() - (flow.nextSentAt or os.clock()) >= 3 then
                 if flow.nextSentWave ~= c.wave then flow.nextAttempts = 0 end
                 if (flow.nextAttempts or 0) >= 3 then
                     status('Next Wave remains unconfirmed. Check the native menu or restart Auto Defense.')
-                    return false
+                    return early and owns() and P.canFight(context())
                 end
                 for _, layout in ipairs({'Row','Line'}) do
                     if activate({'HUD','DefenseGameplayHUD','HeaderFade','Content','Header',layout,'NextWave','Press','Button'}, function()
+                        local fresh=context()
                         return owns() and enabled(UI.DefenseNextToggle)
-                            and P.canAdvance(context(),workspace:GetServerTimeNow())
+                            and (P.canAdvance(fresh,workspace:GetServerTimeNow())
+                                or (enabled(UI.DefenseEarlyNextToggle) and P.canStartEarly(fresh,workspace:GetServerTimeNow())))
                     end) then
                         flow.nextSentWave, flow.nextSentAt = c.wave, os.clock()
                         flow.nextAttempts = (flow.nextAttempts or 0) + 1
@@ -19777,8 +20178,9 @@ return P
                     end
                 end
             end
-            status('Wave '..tostring(c.cleared)..' cleared; waiting for the next wave...')
-            return false
+            status(early and 'Starting the next wave while fighting; waiting for native wave confirmation...'
+                or 'Wave '..tostring(c.cleared)..' cleared; waiting for the next wave...')
+            return early and owns() and P.canFight(context())
         end
         if P.canFight(c) then return true end
         status('Wave '..tostring(c.wave)..' | Cleared '..tostring(c.cleared)..' | Lives '..tostring(c.lives)..'; waiting for the next wave.')
@@ -20840,6 +21242,7 @@ end)
 
 -- Set only after controls and background workers have initialized successfully.
 Runtime.ready = true
+Hub.syncActivityWatchdogSettings()
 warn("[Cosmic test] Initialization complete.")
 ]=]
 return assert(loadstring(recoverySource))(hubSource,recoverySource)
