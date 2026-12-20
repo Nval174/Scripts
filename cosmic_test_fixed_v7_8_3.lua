@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Early Waves and Activity Recovery v1. Includes Auto Defeat and results/dialog fixes. Run the entire bundle.
+-- Cosmic Hub v7.8.16 Early Wave Status Fix1. Includes Auto Defeat, early waves, activity recovery, and prior Defense fixes. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_early_wave_watchdog_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_early_wave_status_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -20087,6 +20087,35 @@ return P
         return 'manual_boon'
     end
 
+    -- Keep current wave feedback alongside combat text. This renderer reads
+    -- current context only and never dispatches or acknowledges a game action.
+    Hub.decorateDefenseCombatStatus = function(text,generation)
+        if type(text)~='string' then return text end
+        local ok,note=pcall(function()
+            local c,flow=context(),D.flow
+            if not enabled(UI.DefenseEarlyNextToggle) or not enabled(UI.DefenseNextToggle)
+                or not c or not P.canFight(c) or not flow or flow.generation~=generation or flow.key~=c.runId
+                or not Hub.isCombatRunCurrent('defense',generation) or not D.fightAllowed(c)
+                or (Hub.defenseGemOnly and Hub.defenseGemOnly()) then return nil end
+            if c.wave%5==0 then return 'Next wave: waiting for the boss wave to clear.' end
+            local now=workspace:GetServerTimeNow()
+            if type(now)~='number' or now~=now or now<=-math.huge or now>=math.huge then return nil end
+            if type(c.nextAt)~='number' or c.nextAt~=c.nextAt or c.nextAt<=-math.huge or c.nextAt>=math.huge then
+                return 'Early next wave: native availability not observed.'
+            end
+            if now<c.nextAt then return string.format('Early next wave: unlock in %ds.',math.ceil(c.nextAt-now)) end
+            local attempts=flow.nextSentWave==c.wave and flow.nextAttempts or nil
+            if type(attempts)=='number' and attempts>=1 and attempts<=3 and attempts%1==0 then
+                if attempts==3 and type(flow.nextSentAt)=='number' and os.clock()-flow.nextSentAt>=3 then
+                    return 'Early next wave: no wave change after 3 attempts; check native controls.'
+                end
+                return string.format('Early next wave: attempt %d/3; awaiting wave change.',attempts)
+            end
+            return 'Early next wave: no activation recorded yet.'
+        end)
+        return ok and type(note)=='string' and (text..'\n'..note) or text
+    end
+
     Hub.tickDefenseFlow = function(_, generation)
         local ownsBase = base(generation)
         if not ownsBase() then return false end
@@ -20796,6 +20825,7 @@ startCombatLoop = function(mode)
                     tostring(packSource or "?"), tostring(engageResult)
                 )
                 if not ownsCombatMovement() then break end
+                if mode == "defense" and Hub.decorateDefenseCombatStatus then statusLine = Hub.decorateDefenseCombatStatus(statusLine,myGen) end
                 setParagraphText(statusParagraph, statusLine)
             else
                 if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition() end
@@ -20821,6 +20851,7 @@ startCombatLoop = function(mode)
                     noTargetMsg = L("Wave limpa — avançando para o próximo stage...", "Wave cleared — advancing to next stage...")
                 end
                 if not ownsCombatMovement() then break end
+                if mode == "defense" and Hub.decorateDefenseCombatStatus then noTargetMsg = Hub.decorateDefenseCombatStatus(noTargetMsg,myGen) end
                 setParagraphText(statusParagraph, noTargetMsg)
             end
 
