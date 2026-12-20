@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Defense dialog fix1: hidden confirmation-container fix. Run the entire bundle.
+-- Cosmic Hub v7.8.16 Defense results fix1: current native results window, including dialog fix1. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_defense_dialog_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_defense_results_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -19131,6 +19131,11 @@ return P
         end
         return cursor == LocalPlayer
     end
+    -- A generic Raid result latch can outlive its UI. Defense uses its current
+    -- native window plus RunOver and its identity-checked server snapshot.
+    D.resultsVisible = function()
+        return visible(gui({'MatchResults','MatchResultsRoot','MatchResults','Window'}))
+    end
     local function buttonReady(button)
         return button and button:IsA('GuiButton') and visible(button) and button.Active and button.Interactable
     end
@@ -19574,7 +19579,7 @@ return P
         return function()
             local currentOffer = offer()
             local fresh = context()
-            return owns() and D.fightAllowed(fresh) and not workspace:GetAttribute('RunOver') and not isMatchResultsGuiOpen()
+            return owns() and D.fightAllowed(fresh) and not workspace:GetAttribute('RunOver') and not D.resultsVisible()
                 and type(currentOffer) ~= 'table'
                 and Hub.rewardContinueClear(owns) == true and owns()
                 and (not enabled(UI.DefensePlaceToggle) or (D.flow and D.flow.placementConfirmed))
@@ -19615,7 +19620,7 @@ return P
             else status('Waiting for the native Defense Retry button (Wave firesignal required)...') end
             return false
         end
-        if workspace:GetAttribute('RunOver') or isMatchResultsGuiOpen() then status('Waiting for Defense results to settle...'); return false end
+        if workspace:GetAttribute('RunOver') or D.resultsVisible() then status('Waiting for Defense results to settle...'); return false end
         local harvestAction = forfeit(c, flow, owns)
         if harvestAction and harvestAction ~= 'fight' then return false end
         local clear = Hub.tickRewardContinue(owns)
