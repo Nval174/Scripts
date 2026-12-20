@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Defense results fix1: current native results window, including dialog fix1. Run the entire bundle.
+-- Cosmic Hub v7.8.16 Auto Defeat v1: intentional loss and native Retry; includes results/dialog fixes. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_defense_results_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_auto_defeat_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -7456,9 +7456,9 @@ Hub.bindNetworkListeners = function()
 
     connectIncoming("Tower_Result", Hub.observeTowerResult)
     connectIncoming("Gamemode_RunReset", function(...)
-        Hub.resetTowerRun(...)
         Hub.defenseInbox = nil
         if Hub.Defense and Hub.Defense.reset then Hub.Defense.reset() end
+        Hub.resetTowerRun(...)
     end)
     connectIncoming("Defense_Reserves", function(ids, runId)
         if Hub.Defense and Hub.Defense.reservesEvent then Hub.Defense.reservesEvent(ids,runId)
@@ -11152,7 +11152,7 @@ end
 Hub.settingsActivationReady = function(id)
     if id == "AutoDefense" then
         for _, key in ipairs({"DefenseTargetPriority","DefenseGemFirst","DefenseAutoNext","DefenseAutoRetry","DefenseAutoPlace",
-            "DefenseReserveA","DefenseReserveB","DefenseReserveLane","DefenseAutoBoons","DefenseBoonPriority","DefenseBoonCardSelect","DefenseAutoForfeit","DefenseForfeitWave"}) do
+            "DefenseReserveA","DefenseReserveB","DefenseReserveLane","DefenseAutoBoons","DefenseBoonPriority","DefenseBoonCardSelect","DefenseAutoForfeit","DefenseForfeitWave","DefenseAutoDefeat","DefenseDefeatWave"}) do
             if Hub.pendingSettingsControls[key] then return false end
         end
         return Hub.tickDefenseFlow ~= nil
@@ -12343,6 +12343,37 @@ UI.DefenseForfeitWave = addHubControl(Tabs.Defense, 'AddInput', 'DefenseForfeitW
     Title = 'Forfeit at Wave', Description = 'Finish Gem Chests and rewards at this wave, then forfeit and enter Defense again.',
     Default = '20', Numeric = true, Finished = true,
 })
+UI.DefenseDefeatToggle = addHubControl(Tabs.Defense, 'AddToggle', 'DefenseAutoDefeat', {
+    Title = 'Auto Defeat & Repeat', Description = 'Finish Gem Chests, stop your attacks, then Retry after defeat. Stationed guards stay in place.', Default = false,
+})
+UI.DefenseDefeatWave = addHubControl(Tabs.Defense, 'AddInput', 'DefenseDefeatWave', {
+    Title = 'Defeat at Wave', Description = 'At this current wave, finish Gem Chests and wait to lose before starting the next run.',
+    Default = '25', Numeric = true, Finished = true,
+})
+do
+    (function()
+        for _, pair in ipairs({{UI.DefenseDefeatToggle,UI.DefenseForfeitToggle},{UI.DefenseForfeitToggle,UI.DefenseDefeatToggle}}) do
+            local selected, other = pair[1], pair[2]
+            local previous = selected.Value
+            selected:OnChanged(function(on)
+                local changed = on ~= previous
+                previous = on
+                if changed and Hub.Defense and Hub.Defense.cancelEndAction then Hub.Defense.cancelEndAction() end
+                if on == true and other.Value == true then other:SetValue(false) end
+            end)
+        end
+        for _, pair in ipairs({{UI.DefenseDefeatWave,UI.DefenseDefeatToggle},{UI.DefenseForfeitWave,UI.DefenseForfeitToggle}}) do
+            local control, toggle = pair[1], pair[2]
+            local previous = control.Value
+            control:OnChanged(function(value)
+                local changed = value ~= previous
+                previous = value
+                if changed and toggle.Value == true and Hub.Defense and Hub.Defense.cancelEndAction then Hub.Defense.cancelEndAction() end
+            end)
+        end
+    end)()
+end
+
 for _, control in ipairs({UI.DefenseReserveA, UI.DefenseReserveB, UI.DefenseLane, UI.DefensePlaceToggle}) do
     control:OnChanged(function()
         if not Hub.isInitializingPreferences and not Hub.applyingPreferences and not Hub.restoringAutomaticSettings
@@ -19139,12 +19170,13 @@ return P
     local function buttonReady(button)
         return button and button:IsA('GuiButton') and visible(button) and button.Active and button.Interactable
     end
-    local function activate(names, owner)
+    local function activate(names, owner, beforeDispatch)
         if not owner() then return false end
         local button = gui(names)
         if not buttonReady(button) or typeof(firesignal) ~= 'function' then return false end
         local signal = button.Activated
         if not owner() or gui(names) ~= button or not buttonReady(button) then return false end
+        if beforeDispatch then beforeDispatch() end
         return pcall(firesignal, signal)
     end
     local function module(names)
@@ -19194,8 +19226,9 @@ return P
     end
     local function ownerFor(generation, c, requireWave)
         local owns = base(generation)
+        local endEpoch = D.endActionEpoch or 0
         return function()
-            if not owns() then return false end
+            if not owns() or (D.endActionEpoch or 0)~=endEpoch then return false end
             local now = context()
             return now and now.state == c.state and now.runId == c.runId and now.epoch == c.epoch
                 and now.world == c.world and now.activity == c.activity and now.status == c.status
@@ -19203,11 +19236,17 @@ return P
         end
     end
     function D.reset()
+        if D.retireRun then
+            if D.lossState then D.retireRun(D.lossState.runId)
+            elseif D.retryReceipt and D.retryReceipt.runId==D.runId then D.retireRun(D.retryReceipt.runId) end
+        end
+        D.lossState=nil
         D.epoch = (D.epoch or 0) + 1
         D.runId, D.snapshot, D.reserves, D.posts, D.state, D.flow = nil, nil, nil, {}, nil, nil
     end
     function D.reservesEvent(ids, runId)
         if mode() ~= 'defense' or type(ids) ~= 'table' or type(runId) ~= 'string' or runId == '' then return end
+        if D.runRetired(runId) then return end
         if D.runId ~= runId or D.state ~= state() then D.reset() end
         D.runId, D.reserves, D.state, D.world = runId, table.clone(ids), state(), Hub.worldCacheEpoch or 0
     end
@@ -19219,6 +19258,7 @@ return P
     function D.snapshotEvent(snapshot)
         if mode() ~= 'defense' or type(snapshot) ~= 'table' or snapshot.gamemodeId ~= 'defense'
             or snapshot.activityId ~= 'default' or type(snapshot.runId) ~= 'string' or snapshot.runId == '' then return end
+        if D.runRetired(snapshot.runId) then return end
         if D.runId and snapshot.runId ~= D.runId then return end
         D.runId, D.snapshot, D.state, D.world = snapshot.runId, snapshot, state(), Hub.worldCacheEpoch or 0
     end
@@ -19473,13 +19513,53 @@ return P
         if not owns() then return end
         if pcall(fire,remote,false) and owns() then flow.nextHoldAttackAt=os.clock()+0.5 end
     end
+    local function selection()
+        local defeat,forfeiting=enabled(UI.DefenseDefeatToggle),enabled(UI.DefenseForfeitToggle)
+        if defeat and forfeiting then return 'conflict' end
+        if defeat then return 'defeat',tonumber(value(UI.DefenseDefeatWave)) end
+        if forfeiting then return 'forfeit',tonumber(value(UI.DefenseForfeitWave)) end
+    end
+    D.cancelEndAction = function()
+        D.endActionEpoch=(D.endActionEpoch or 0)+1
+        D.lossState=nil
+        if D.flow then D.flow.harvest,D.flow.forfeitOpened=nil,nil end
+    end
+    D.retireRun = function(runId)
+        if type(runId)~='string' or runId=='' then return end
+        local retired=D.retiredRuns
+        if not retired then retired={ids={},order={}};D.retiredRuns=retired end
+        if retired.ids[runId] then return end
+        retired.ids[runId]=true;retired.order[#retired.order+1]=runId
+        if #retired.order>256 then retired.ids[table.remove(retired.order,1)]=nil end
+    end
+    D.runRetired = function(runId)
+        return D.retiredRuns~=nil and D.retiredRuns.ids[runId]==true
+    end
+    D.lossCurrent = function(c)
+        c=c or context()
+        local loss=D.lossState
+        local kind,limit=selection()
+        if not loss or not enabled(UI.AutoDefenseToggle) or kind~='defeat' or limit~=loss.limit or not P.context(c)
+            or (c.status~='ongoing' and c.status~='defeat') or c.runId~=loss.runId or c.state~=loss.state
+            or c.epoch~=loss.epoch or c.world~=loss.world or loss.endEpoch~=(D.endActionEpoch or 0) then return nil end
+        return loss
+    end
+    D.intentionalLoss = function(c) return D.lossCurrent(c)~=nil end
+    D.holdIntentionalLoss = function(c,owns)
+        local loss=D.lossCurrent(c)
+        if not loss then return false end
+        holdForfeitAttack(loss,function()return owns() and D.lossCurrent()==loss end)
+        return true
+    end
     Hub.defenseGemOnly = function()
-        return enabled(UI.DefenseForfeitToggle) and P.shouldForfeit(context(),tonumber(value(UI.DefenseForfeitWave))) == true
+        local kind,limit=selection()
+        return (kind=='forfeit' or kind=='defeat') and P.shouldForfeit(context(),limit)==true
     end
     Hub.isDefenseTargetAllowed = function(target)
         return not Hub.defenseGemOnly() or getEcsEnemyName(target)=='Gem Chest'
     end
     D.fightAllowed = function(c)
+        if D.intentionalLoss(c) then return false end
         if Hub.defenseGemOnly() then
             return P.context(c) and c.status=='ongoing' and type(c.lives)=='number' and c.lives>0
                 and D.flow and D.flow.harvest and D.flow.harvest.action=='fight'
@@ -19487,27 +19567,40 @@ return P
         return P.canFight(c)
     end
     return function(c,flow,owns)
-        if not enabled(UI.DefenseForfeitToggle) then flow.harvest=nil;return nil end
-        local limit=tonumber(value(UI.DefenseForfeitWave))
-        if not limit or limit<1 or limit%1~=0 then status('Enter a whole Defense forfeit wave of at least 1.');return 'wait' end
+        local kind,limit=selection()
+        if not kind then flow.harvest=nil;return nil end
+        if kind=='conflict' then status('Choose either Auto Forfeit or Auto Defeat.');return 'wait' end
+        if not limit or limit<1 or limit%1~=0 then status('Enter a whole Defense '..kind..' wave of at least 1.');return 'wait' end
+        local endEpoch=D.endActionEpoch or 0
+        local function selected()
+            local currentKind,currentLimit=selection()
+            return owns() and currentKind==kind and currentLimit==limit and (D.endActionEpoch or 0)==endEpoch
+        end
+        if not selected() then return 'wait' end
+        if D.intentionalLoss(c) then
+            D.holdIntentionalLoss(c,selected)
+            status('Waiting for Defense defeat; your attacks are suppressed. Stationed guards remain active.')
+            return 'wait'
+        end
         if not P.shouldForfeit(c,limit) then flow.harvest=nil;return nil end
-        if not flow.harvest or flow.harvest.limit~=limit then
-            flow.harvest={limit=limit,lastBusyAt=workspace:GetServerTimeNow(),action='wait',reveals={}}
+        if not flow.harvest or flow.harvest.limit~=limit or flow.harvest.kind~=kind or flow.harvest.endEpoch~=endEpoch then
+            flow.harvest={kind=kind,limit=limit,endEpoch=endEpoch,lastBusyAt=workspace:GetServerTimeNow(),action='wait',reveals={}}
             flow.forfeitOpened=nil
-            holdForfeitAttack(flow,owns)
+            holdForfeitAttack(flow,selected)
         end
         local harvest=flow.harvest
+        if not selected() or not harvest or harvest.kind~=kind or harvest.endEpoch~=endEpoch then return 'wait' end
         if harvest.sent then
-            holdForfeitAttack(flow,owns)
+            holdForfeitAttack(flow,selected)
             status(os.clock()-(harvest.sentAt or os.clock())>=20
                 and 'Forfeit is still unconfirmed; check the native menu.'
                 or 'Forfeit requested; waiting to return and enter Defense again...')
             return 'wait'
         end
         local function inspectReady()
-            if not owns() or not enabled(UI.DefenseForfeitToggle) or tonumber(value(UI.DefenseForfeitWave))~=limit then return nil end
+            if not selected() then return nil end
             local evidence=inspectForfeitGems()
-            if not owns() then return nil end
+            if not selected() then return nil end
             local now=workspace:GetServerTimeNow()
             if not evidence then harvest.lastBusyAt=now;harvest.action='wait';return nil end
             if evidence.live>0 or evidence.models>0 then harvest.lastBusyAt=now end
@@ -19520,33 +19613,42 @@ return P
         end
         local evidence=inspectReady()
         if not evidence then
-            holdForfeitAttack(flow,owns);status('Waiting for Gem detection before Forfeit...');return 'wait'
+            holdForfeitAttack(flow,selected);status('Waiting for Gem detection before '..(kind=='defeat' and 'intentional defeat' or 'Forfeit')..'...');return 'wait'
         end
         local clear,rewardToken=Hub.tickRewardContinue(owns)
-        if not owns() then return 'wait' end
+        if not selected() then return 'wait' end
         if not clear or evidence.revealing then
             if not clear then harvest.lastBusyAt=workspace:GetServerTimeNow() end
             harvest.action='wait'
-            holdForfeitAttack(flow,owns);status('Finishing Gem Chest rewards before Forfeit...');return 'wait'
+            holdForfeitAttack(flow,selected);status('Finishing Gem Chest checks before '..(kind=='defeat' and 'intentional defeat' or 'Forfeit')..'...');return 'wait'
         end
         if evidence.target then
             harvest.action='fight'
-            status('Clearing Gem Chests before Forfeit ('..tostring(math.max(evidence.live,evidence.models))..' detected).')
+            status('Clearing Gem Chests before '..(kind=='defeat' and 'intentional defeat' or 'Forfeit')..' ('..tostring(math.max(evidence.live,evidence.models))..' detected).')
             return 'fight'
         end
         harvest.action='wait'
-        holdForfeitAttack(flow,owns)
+        holdForfeitAttack(flow,selected)
         if evidence.live>0 or evidence.models>0 then
             status('Waiting for remaining Gem Chests to become attackable or despawn...');return 'wait'
         end
         if workspace:GetServerTimeNow()-harvest.lastBusyAt<3 then
-            status('Checking Gem Chest spawns and finishing rewards before Forfeit...');return 'wait'
+            status('Checking Gem Chest spawns before '..(kind=='defeat' and 'intentional defeat' or 'Forfeit')..'...');return 'wait'
         end
         local function readyToLeave()
+            if not selected() or Hub.rewardContinueClear(selected,rewardToken)~=true or not selected() then return false end
             local latest=inspectReady()
             return latest and latest.live==0 and latest.models==0 and not latest.revealing
                 and workspace:GetServerTimeNow()-harvest.lastBusyAt>=3
-                and Hub.rewardContinueClear(owns,rewardToken)==true and owns()
+                and selected()
+        end
+        if kind=='defeat' then
+            if not readyToLeave() then status('Checking Gem Chest spawns before intentional defeat...');return 'wait' end
+            D.lossState={runId=c.runId,state=c.state,epoch=c.epoch,world=c.world,limit=limit,endEpoch=endEpoch}
+            harvest.action='wait'
+            D.holdIntentionalLoss(c,selected)
+            status('Waiting for Defense defeat; your attacks are suppressed. Stationed guards remain active.')
+            return 'wait'
         end
         local confirm={'ConfirmationPrompt','ConfirmWindow','Stage','Band','Buttons','Confirm','Button'}
         if flow.forfeitOpened and visible(gui(confirm)) then
@@ -19575,13 +19677,15 @@ return P
     Hub.captureDefenseFightOwner = function(generation)
         local c = context()
         if not D.fightAllowed(c) then return nil end
+        local endEpoch = D.endActionEpoch or 0
         local owns = ownerFor(generation, c, true)
         return function()
             local currentOffer = offer()
             local fresh = context()
-            return owns() and D.fightAllowed(fresh) and not workspace:GetAttribute('RunOver') and not D.resultsVisible()
+            return owns() and (D.endActionEpoch or 0)==endEpoch and D.fightAllowed(fresh) and not workspace:GetAttribute('RunOver') and not D.resultsVisible()
                 and type(currentOffer) ~= 'table'
-                and Hub.rewardContinueClear(owns) == true and owns()
+                and Hub.rewardContinueClear(owns) == true and owns() and D.fightAllowed(context())
+                and not workspace:GetAttribute('RunOver') and not D.resultsVisible() and owns()
                 and (not enabled(UI.DefensePlaceToggle) or (D.flow and D.flow.placementConfirmed))
         end
     end
@@ -19599,24 +19703,43 @@ return P
         restoreReserves(owns)
         if not owns() then return false end
         renderReserves(D.reserves)
+        if D.intentionalLoss(c) then
+            D.holdIntentionalLoss(c,owns)
+            if not owns() then return false end
+        end
         if c.status ~= 'ongoing' then
             if c.status ~= 'defeat' then status('Defense ended: '..tostring(c.status)..'; waiting for the native result.'); return false end
+            local intentional = D.lossCurrent(c)
+            local function retryEnabled()
+                return intentional and D.lossCurrent()==intentional or (not intentional and enabled(UI.DefenseRetryToggle))
+            end
             local clear, token = Hub.tickRewardContinue(owns)
-            if not owns() then return false end
+            if not owns() or not retryEnabled() then
+                if owns() then status('Defense defeated; Auto Retry is off.') end
+                return false
+            end
             if not clear then status('Continuing native Defense rewards...'); return false end
-            if not enabled(UI.DefenseRetryToggle) then status('Defense defeated; Auto Retry is off.'); return false end
-            if flow.retrySent then
-                status(os.clock() - (flow.retryAt or os.clock()) >= 20
+            local retryState = D.retryReceipt
+            if retryState and retryState.runId == c.runId then
+                status(os.clock() - (retryState.retryAt or os.clock()) >= 20
                     and 'Retry is still unconfirmed. Check the native result menu or restart Auto Defense.'
                     or 'Retry requested; waiting for a new Defense run...')
                 return false
             end
-            if activate({'MatchResults','MatchResultsRoot','MatchResults','Window','Content','Body','Actions','retryAction','retry','Button'}, function()
-                return owns() and enabled(UI.DefenseRetryToggle) and Hub.rewardContinueClear(owns,token) == true and owns()
-            end) then
-                flow.retrySent = true
-                flow.retryAt = os.clock()
-                status('Retry requested; waiting for a new Defense run...')
+            local receipt
+            local dispatched = activate({'MatchResults','MatchResultsRoot','MatchResults','Window','Content','Body','Actions','retryAction','retry','Button'}, function()
+                return owns() and retryEnabled() and Hub.rewardContinueClear(owns,token) == true and owns() and retryEnabled()
+            end, function()
+                -- Reserve the receipt before invoking a potentially yielding native
+                -- callback. Selection changes and worker restarts cannot resend it.
+                receipt={runId=c.runId,retryAt=os.clock(),intentional=intentional~=nil}
+                D.retryReceipt=receipt
+            end)
+            if receipt then receipt.dispatchResult=dispatched and 'dispatched' or 'unconfirmed' end
+            if not owns() then return false end
+            if receipt then
+                status(dispatched and 'Retry requested; waiting for a new Defense run...'
+                    or 'Native Retry is unconfirmed; check the native result menu.')
             else status('Waiting for the native Defense Retry button (Wave firesignal required)...') end
             return false
         end
@@ -19666,6 +19789,7 @@ return P
         return findNextEnemy(nil, {'Nearest'}, skipImmune, skipShielded, nil, 'Gem Chest')
     end
     Hub.cancelDefenseEntry = function()
+        D.cancelEndAction()
         -- Closing the native page cancels its pending solo auto-ready observer.
         local generation, activeMode = CombatState.generation, CombatState.activeMode
         local ui = module({'Client','services','ClientUIService'})
