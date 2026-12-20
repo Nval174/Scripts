@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 UI fix1: corrected Defense tab title callback. Run the entire bundle.
+-- Cosmic Hub v7.8.16 Defense controls: boon priorities and Gem Chest Forfeit repeat. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_ui_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_defense_controls_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -11020,7 +11020,7 @@ Hub.settingsControlByObject = setmetatable({}, { __mode = "k" })
 Hub.pendingSettingsControls, Hub.pendingSettingsActivations = {}, {}
 Hub.settingsEditedIds = {}
 Hub.autoSettingsRevision, Hub.autoSettingsDirty = 0, false
-Hub.settingsExcluded = { CosmicProfileName = true, CosmicProfileSelect = true, SingleCodeInput = true, RaidBoonToMove = true }
+Hub.settingsExcluded = { CosmicProfileName = true, CosmicProfileSelect = true, SingleCodeInput = true, RaidBoonToMove = true, DefenseBoonToMove = true }
 Hub.settingsUnavailable = { AutoExecOnTeleport = true, AutoRetreatRegen = true }
 Hub.settingsActivationOrder = { "RefreshTraitChampionsToggle", "AutoCollectAllQuests", "AutoAcceptAllQuests",
     "AutoClaimRewards", "AutoBuyMerchants", "AutoSummonContinuousToggle", "AutoTraitRoll", "Auto Click", "AutoBoss", "AutoRaidMain", "AutoTower", "AutoDefense" }
@@ -11152,7 +11152,7 @@ end
 Hub.settingsActivationReady = function(id)
     if id == "AutoDefense" then
         for _, key in ipairs({"DefenseTargetPriority","DefenseGemFirst","DefenseAutoNext","DefenseAutoRetry","DefenseAutoPlace",
-            "DefenseReserveA","DefenseReserveB","DefenseReserveLane","DefenseAutoBoons","DefenseBoonPriority","DefenseAutoForfeit","DefenseForfeitWave"}) do
+            "DefenseReserveA","DefenseReserveB","DefenseReserveLane","DefenseAutoBoons","DefenseBoonPriority","DefenseBoonCardSelect","DefenseAutoForfeit","DefenseForfeitWave"}) do
             if Hub.pendingSettingsControls[key] then return false end
         end
         return Hub.tickDefenseFlow ~= nil
@@ -12246,16 +12246,101 @@ UI.defenseReservesParagraph = addHubControl(Tabs.Defense, 'AddParagraph', {
 UI.DefenseBoonsToggle = addHubControl(Tabs.Defense, 'AddToggle', 'DefenseAutoBoons', {
     Title = 'Auto Defense Boons', Default = true,
 })
-UI.DefenseBoonPriority = addHubControl(Tabs.Defense, 'AddInput', 'DefenseBoonPriority', {
-    Title = 'Boon Priority (first to last)',
-    Description = 'Comma-separated: Frenzy, Might, Quickcast, Finisher, Fortitude, Reinforcements. Unlisted offered boons follow.',
-    Default = 'Frenzy, Might, Quickcast, Finisher, Fortitude, Reinforcements', Finished = true,
-})
+-- BEGIN DEFENSE RAID-STYLE BOON CONTROLS
+do
+    local defaults = {'frenzy','might','quickcast','finisher','fortitude','reinforcements'}
+    local names = {frenzy='Frenzy',might='Might',quickcast='Quickcast',finisher='Finisher',fortitude='Fortitude',reinforcements='Reinforcements'}
+    local function normalize(text)
+        local order = {}
+        for item in tostring(text or ''):gmatch('[^,]+') do
+            local id = item:lower():match('^%s*(.-)%s*$')
+            if names[id] and not table.find(order,id) then order[#order+1]=id end
+        end
+        for _,id in ipairs(defaults) do if not table.find(order,id) then order[#order+1]=id end end
+        return order
+    end
+    local function order() return normalize(UI.DefenseBoonPriority and UI.DefenseBoonPriority.Value) end
+    local function labels(ids)
+        local out = {}
+        for _,id in ipairs(ids) do out[#out+1]=names[id] end
+        return out
+    end
+    Hub.getDefenseBoonPriority = function()
+        local allowed, priority = {}, {}
+        for _,label in ipairs(Hub.dropdownValues(UI.DefenseBoonDropdown)) do
+            if type(label)=='string' then allowed[label:lower()]=true end
+        end
+        for _,id in ipairs(order()) do if allowed[id] then priority[#priority+1]=id end end
+        return priority
+    end
+    Hub.renderDefenseBoonPriority = function()
+        local ranked = order()
+        local picker = UI.DefenseBoonSelectDropdown
+        if picker then
+            local values = labels(ranked)
+            local same = type(picker.Values)=='table' and #picker.Values==#values
+            if same then for i,label in ipairs(values) do if picker.Values[i]~=label then same=false;break end end end
+            if not same then picker:SetValues(values,table.find(values,picker.Value) and picker.Value or values[1]) end
+        end
+        if not UI.DefenseBoonOrderParagraph then return end
+        local allowed,lines = {},{}
+        for _,id in ipairs(Hub.getDefenseBoonPriority()) do allowed[id]=true end
+        for i,id in ipairs(ranked) do
+            lines[#lines+1]=string.format('%d. %s%s',i,names[id],allowed[id] and ' ✓' or L(' (não selecionado)',' (not selected)'))
+        end
+        setParagraphText(UI.DefenseBoonOrderParagraph,table.concat(lines,'\n'))
+    end
+    -- Retain the existing registered Input ID/type for older saved profiles.
+    -- This backing value has no visible editor; the buttons update it.
+    UI.DefenseBoonPriority = {Value=table.concat(defaults,', '),listeners={}}
+    function UI.DefenseBoonPriority:OnChanged(callback) self.listeners[#self.listeners+1]=callback end
+    function UI.DefenseBoonPriority:SetValue(text)
+        self.Value=table.concat(normalize(text),', ')
+        Hub.renderDefenseBoonPriority()
+        for _,callback in ipairs(self.listeners) do callback(self.Value) end
+    end
+    Hub.registerSettingsControl(UI.DefenseBoonPriority,'DefenseBoonPriority','AddInput',{})
+    Hub.moveDefenseBoon = function(label,direction)
+        if not Runtime.alive or type(label)~='string' then return false end
+        local ranked,id = order(),label:lower()
+        local index = table.find(ranked,id)
+        if not index then return false end
+        local target
+        if direction=='top' then target=1
+        elseif direction=='up' then target=math.max(1,index-1)
+        elseif direction=='down' then target=math.min(#ranked,index+1)
+        else return false end
+        if target==index then return false end
+        table.remove(ranked,index);table.insert(ranked,target,id)
+        UI.DefenseBoonPriority:SetValue(table.concat(ranked,', '))
+        return true
+    end
+    UI.DefenseBoonDropdown = addHubControl(Tabs.Defense,'AddDropdown','DefenseBoonCardSelect',{
+        Title=T('Boons Preferidos (Defesa)','Preferred Boons (Defense)'),
+        Values=labels(defaults),Multi=true,Default=labels(defaults),
+    })
+    UI.DefenseBoonDropdown:OnChanged(Hub.renderDefenseBoonPriority)
+    UI.DefenseBoonOrderParagraph = addHubControl(Tabs.Defense,'AddParagraph',{
+        Title=T('Prioridade dos Boons (Topo = Maior)','Boon Priority (Top = Highest)'),Content='',
+    })
+    UI.DefenseBoonSelectDropdown = addHubControl(Tabs.Defense,'AddDropdown','DefenseBoonToMove',{
+        Title=T('Boon para Mover','Boon to Move'),Values=labels(order()),Multi=false,Default=1,
+    })
+    for _,action in ipairs({{'up','Mover para Cima','Move Up'},{'down','Mover para Baixo','Move Down'},{'top','Mover para o Topo','Move to Top'}}) do
+        addHubControl(Tabs.Defense,'AddButton',{
+            Title=T(action[2],action[3]),
+            Callback=function() Hub.moveDefenseBoon(UI.DefenseBoonSelectDropdown.Value,action[1]) end,
+        })
+    end
+    bindLanguage(Hub.renderDefenseBoonPriority)
+end
+-- END DEFENSE RAID-STYLE BOON CONTROLS
+
 UI.DefenseForfeitToggle = addHubControl(Tabs.Defense, 'AddToggle', 'DefenseAutoForfeit', {
-    Title = 'Auto Forfeit After Wave', Default = false,
+    Title = 'Auto Forfeit & Repeat', Default = false,
 })
 UI.DefenseForfeitWave = addHubControl(Tabs.Defense, 'AddInput', 'DefenseForfeitWave', {
-    Title = 'Waves to Clear Before Forfeit', Description = 'Forfeit through the native dialog, then stop Auto Defense.',
+    Title = 'Forfeit at Wave', Description = 'Finish Gem Chests and rewards at this wave, then forfeit and enter Defense again.',
     Default = '20', Numeric = true, Finished = true,
 })
 for _, control in ipairs({UI.DefenseReserveA, UI.DefenseReserveB, UI.DefenseLane, UI.DefensePlaceToggle}) do
@@ -19009,7 +19094,7 @@ function P.canAdvance(c, now)
 end
 function P.shouldForfeit(c, limit)
     return P.context(c) and c.status == 'ongoing' and type(limit) == 'number' and limit >= 1
-        and limit % 1 == 0 and c.cleared >= limit
+        and limit % 1 == 0 and type(c.lives) == 'number' and c.lives > 0 and c.wave >= limit
 end
 return P
 
@@ -19247,12 +19332,7 @@ return P
         return false
     end
     local function boonPriority()
-        local out = {}
-        for item in tostring(value(UI.DefenseBoonPriority) or ''):gmatch('[^,]+') do
-            local id = item:lower():match('^%s*(.-)%s*$')
-            if table.find({'might','fortitude','quickcast','frenzy','finisher','reinforcements'}, id) and not table.find(out,id) then out[#out + 1] = id end
-        end
-        return out
+        return Hub.getDefenseBoonPriority()
     end
     local function boons(c, flow, owns)
         local current = offer()
@@ -19278,17 +19358,27 @@ return P
         end
         if not enabled(UI.DefenseBoonsToggle) then status('Choose a Defense boon in the native menu.'); return false end
         if flow.pendingBoon then status('Waiting for boon confirmation: '..flow.pendingBoon.id); return false end
-        local id = P.pick(current, boonPriority(), c.runId, c.wave, workspace:GetServerTimeNow())
-        if not id then status('Waiting for an active Defense boon offer...'); return false end
+        local priority = boonPriority()
+        local function priorityCurrent()
+            local latest = boonPriority()
+            if #latest ~= #priority then return false end
+            for i,id in ipairs(priority) do if latest[i] ~= id then return false end end
+            return true
+        end
+        if #priority == 0 then status('Select Defense boons above or choose one manually.'); return false end
+        local id = P.pick(current, priority, c.runId, c.wave, workspace:GetServerTimeNow())
+        if id and not table.find(priority,id) then id = nil end
+        if not id then status('No selected Defense boon is offered; waiting for a manual choice.'); return false end
         local remote = getNetworkRemote('Defense_PickCard')
         if not owns() or not remote or not remote:IsA('RemoteEvent') then return false end
         local fresh = offer()
         if not owns() or fresh ~= current or P.pick(fresh, {id}, c.runId, c.wave, workspace:GetServerTimeNow()) ~= id then return false end
         local before = takenCount(id)
         local fire = remote.FireServer
-        if not owns() or not enabled(UI.DefenseBoonsToggle) then return false end
+        if not owns() or not enabled(UI.DefenseBoonsToggle) or not priorityCurrent() or not owns() then return false end
         local latest = offer()
-        if not owns() or latest ~= current or P.pick(latest,{id},c.runId,c.wave,workspace:GetServerTimeNow()) ~= id then return false end
+        if not owns() or latest ~= current or P.pick(latest,{id},c.runId,c.wave,workspace:GetServerTimeNow()) ~= id
+            or not priorityCurrent() or not enabled(UI.DefenseBoonsToggle) or not owns() then return false end
         local ok = pcall(fire, remote, current.runId, current.wave, id)
         if ok and owns() then flow.pendingBoon = {id=id,wave=c.wave,before=before}; status('Boon requested: '..id) end
         return false
@@ -19343,44 +19433,147 @@ return P
         end
         return false
     end
-    local function forfeit(c, flow, owns)
-        if not enabled(UI.DefenseForfeitToggle) then return false end
-        local limit = tonumber(value(UI.DefenseForfeitWave))
-        if not limit or limit < 1 or limit % 1 ~= 0 then status('Enter a whole Defense forfeit wave of at least 1.'); return true end
-        if not P.shouldForfeit(c, limit) then return false end
-        local confirm = {'ConfirmationPrompt','ConfirmWindow','Stage','Band','Buttons','Confirm','Button'}
-        if flow.forfeitOpened and visible(gui(confirm)) then
-            local heading = gui({'ConfirmationPrompt','ConfirmWindow','Stage','Band','Heading'})
-            local label = path(gui(confirm), {'ContentFrame','Label'})
-            if not heading or heading.Text ~= 'Forfeit Match?' or not label or label.Text ~= 'Forfeit' then
-                status('Waiting for the native Forfeit dialog; another confirmation is open.')
-                return true
+    local forfeit = (function()
+    -- Gem models establish presence only. Combat still uses the mapped ECS target.
+    local function inspectForfeitGems()
+        if not hasEcsReady() then return nil end
+        local ok,evidence = pcall(function()
+            local live = 0
+            local iter = ecsWorld:query(Components.Team,Components.DisplayName,Components.Position)
+            if not iter then return nil end
+            for entity,team,name,position in iter do
+                if teamIsEnemy(team) and name=='Gem Chest' and isFiniteVector3(position)
+                    and isEcsEnemyAliveInCurrentWorld(entity) then live=live+1 end
             end
-            if activate(confirm, function()
-                return owns() and enabled(UI.DefenseForfeitToggle) and heading.Parent
-                    and heading.Text == 'Forfeit Match?' and label.Parent and label.Text == 'Forfeit'
-            end) then
-                -- The one-shot native action owns its transition; persist OFF
-                -- immediately so the recovery bootstrap cannot restart farming.
-                UI.AutoDefenseToggle:SetValue(false)
-                Hub.savePersistentTogglesState()
-                status('Native Forfeit requested; Auto Defense stopped.')
-            else status('Waiting for the native Forfeit confirmation...') end
-        elseif not flow.forfeitOpened then
-            if visible(gui({'ConfirmationPrompt'})) then status('Close the existing confirmation dialog before Defense can forfeit.'); return true end
-            flow.forfeitOpened = activate({'HUD','Left','Buttons','Grid','Forfeit','Button'}, owns)
-            status('Cleared wave '..tostring(c.cleared)..'; requesting native Forfeit...')
-        else status('Waiting for the native Forfeit dialog...') end
-        return true
+            local models = 0
+            for _,object in ipairs(workspace:GetChildren()) do
+                if object.Name=='defense_gem_chest' and object:IsA('Model') and object.Parent==workspace then models=models+1 end
+            end
+            local reveals = {}
+            local effects = workspace:FindFirstChild('Effects')
+            for _,effect in ipairs(effects and effects:GetChildren() or {}) do
+                if effect.Name=='ChestReveal' then reveals[#reveals+1]=effect end
+            end
+            return {live=live,models=models,reveals=reveals,
+                target=live>0 and findNextEnemy(nil,{'Nearest'},enabled(UI.SkipImmuneToggle),enabled(UI.SkipShieldedToggle),nil,'Gem Chest') or nil}
+        end)
+        return ok and evidence or nil
     end
+    local function holdForfeitAttack(flow,owns)
+        if not owns() or os.clock()<(flow.nextHoldAttackAt or 0) then return end
+        local remote=getNetworkRemote(Config.Remotes.SetAutoAttack)
+        if not owns() or not remote or not remote:IsA('RemoteEvent') then return end
+        local fire=remote.FireServer
+        if not owns() then return end
+        if pcall(fire,remote,false) and owns() then flow.nextHoldAttackAt=os.clock()+0.5 end
+    end
+    Hub.defenseGemOnly = function()
+        return enabled(UI.DefenseForfeitToggle) and P.shouldForfeit(context(),tonumber(value(UI.DefenseForfeitWave))) == true
+    end
+    Hub.isDefenseTargetAllowed = function(target)
+        return not Hub.defenseGemOnly() or getEcsEnemyName(target)=='Gem Chest'
+    end
+    D.fightAllowed = function(c)
+        if Hub.defenseGemOnly() then
+            return P.context(c) and c.status=='ongoing' and type(c.lives)=='number' and c.lives>0
+                and D.flow and D.flow.harvest and D.flow.harvest.action=='fight'
+        end
+        return P.canFight(c)
+    end
+    return function(c,flow,owns)
+        if not enabled(UI.DefenseForfeitToggle) then flow.harvest=nil;return nil end
+        local limit=tonumber(value(UI.DefenseForfeitWave))
+        if not limit or limit<1 or limit%1~=0 then status('Enter a whole Defense forfeit wave of at least 1.');return 'wait' end
+        if not P.shouldForfeit(c,limit) then flow.harvest=nil;return nil end
+        if not flow.harvest or flow.harvest.limit~=limit then
+            flow.harvest={limit=limit,lastBusyAt=workspace:GetServerTimeNow(),action='wait',reveals={}}
+            flow.forfeitOpened=nil
+            holdForfeitAttack(flow,owns)
+        end
+        local harvest=flow.harvest
+        if harvest.sent then
+            holdForfeitAttack(flow,owns)
+            status(os.clock()-(harvest.sentAt or os.clock())>=20
+                and 'Forfeit is still unconfirmed; check the native menu.'
+                or 'Forfeit requested; waiting to return and enter Defense again...')
+            return 'wait'
+        end
+        local function inspectReady()
+            if not owns() or not enabled(UI.DefenseForfeitToggle) or tonumber(value(UI.DefenseForfeitWave))~=limit then return nil end
+            local evidence=inspectForfeitGems()
+            if not owns() then return nil end
+            local now=workspace:GetServerTimeNow()
+            if not evidence then harvest.lastBusyAt=now;harvest.action='wait';return nil end
+            if evidence.live>0 or evidence.models>0 then harvest.lastBusyAt=now end
+            evidence.revealing=false
+            for _,effect in ipairs(evidence.reveals) do
+                if not harvest.reveals[effect] then harvest.reveals[effect]=now;harvest.lastBusyAt=now end
+                if now-harvest.reveals[effect]<3 then evidence.revealing=true end
+            end
+            return evidence
+        end
+        local evidence=inspectReady()
+        if not evidence then
+            holdForfeitAttack(flow,owns);status('Waiting for Gem detection before Forfeit...');return 'wait'
+        end
+        local clear,rewardToken=Hub.tickRewardContinue(owns)
+        if not owns() then return 'wait' end
+        if not clear or evidence.revealing then
+            if not clear then harvest.lastBusyAt=workspace:GetServerTimeNow() end
+            harvest.action='wait'
+            holdForfeitAttack(flow,owns);status('Finishing Gem Chest rewards before Forfeit...');return 'wait'
+        end
+        if evidence.target then
+            harvest.action='fight'
+            status('Clearing Gem Chests before Forfeit ('..tostring(math.max(evidence.live,evidence.models))..' detected).')
+            return 'fight'
+        end
+        harvest.action='wait'
+        holdForfeitAttack(flow,owns)
+        if evidence.live>0 or evidence.models>0 then
+            status('Waiting for remaining Gem Chests to become attackable or despawn...');return 'wait'
+        end
+        if workspace:GetServerTimeNow()-harvest.lastBusyAt<3 then
+            status('Checking Gem Chest spawns and finishing rewards before Forfeit...');return 'wait'
+        end
+        local function readyToLeave()
+            local latest=inspectReady()
+            return latest and latest.live==0 and latest.models==0 and not latest.revealing
+                and workspace:GetServerTimeNow()-harvest.lastBusyAt>=3
+                and Hub.rewardContinueClear(owns,rewardToken)==true and owns()
+        end
+        local confirm={'ConfirmationPrompt','ConfirmWindow','Stage','Band','Buttons','Confirm','Button'}
+        if flow.forfeitOpened and visible(gui(confirm)) then
+            local heading=gui({'ConfirmationPrompt','ConfirmWindow','Stage','Band','Heading'})
+            local label=path(gui(confirm),{'ContentFrame','Label'})
+            if not heading or heading.Text~='Forfeit Match?' or not label or label.Text~='Forfeit' then
+                status('Waiting for the native Forfeit dialog; another confirmation is open.');return 'wait'
+            end
+            -- Save ON before the one-shot native leave action can teleport us.
+            if Hub.savePersistentTogglesState()~=true then status('Cannot save the Defense repeat state; Forfeit paused.');return 'wait' end
+            if activate(confirm,function()
+                return readyToLeave() and heading.Parent and heading.Text=='Forfeit Match?'
+                    and label.Parent and label.Text=='Forfeit'
+            end) then
+                harvest.sent,harvest.sentAt=true,os.clock()
+                status('Forfeit requested; waiting to return and enter Defense again...')
+            end
+        elseif not flow.forfeitOpened then
+            if visible(gui({'ConfirmationPrompt'})) then status('Close the existing confirmation dialog before Defense can forfeit.');return 'wait' end
+            flow.forfeitOpened=activate({'HUD','Left','Buttons','Grid','Forfeit','Button'},readyToLeave)
+            status('Gem Chest checks complete; requesting native Forfeit...')
+        else status('Waiting for the native Forfeit dialog...') end
+        return 'wait'
+    end
+    end)()
     Hub.captureDefenseFightOwner = function(generation)
         local c = context()
-        if not P.canFight(c) then return nil end
+        if not D.fightAllowed(c) then return nil end
         local owns = ownerFor(generation, c, true)
         return function()
             local currentOffer = offer()
             local fresh = context()
-            return owns() and P.canFight(fresh) and not workspace:GetAttribute('RunOver') and not isMatchResultsGuiOpen()
+            return owns() and D.fightAllowed(fresh) and not workspace:GetAttribute('RunOver') and not isMatchResultsGuiOpen()
                 and type(currentOffer) ~= 'table'
                 and Hub.rewardContinueClear(owns) == true and owns()
                 and (not enabled(UI.DefensePlaceToggle) or (D.flow and D.flow.placementConfirmed))
@@ -19422,7 +19615,8 @@ return P
             return false
         end
         if workspace:GetAttribute('RunOver') or isMatchResultsGuiOpen() then status('Waiting for Defense results to settle...'); return false end
-        if forfeit(c, flow, owns) then return false end
+        local harvestAction = forfeit(c, flow, owns)
+        if harvestAction and harvestAction ~= 'fight' then return false end
         local clear = Hub.tickRewardContinue(owns)
         if not owns() then return false end
         if not clear then status('Continuing native Defense rewards...'); return false end
@@ -19435,6 +19629,7 @@ return P
             status('Reserves confirmed; leaving the outpost menu...')
             return false
         end
+        if harvestAction == 'fight' then return true end
         if P.canAdvance(c, workspace:GetServerTimeNow()) and enabled(UI.DefenseNextToggle) then
             if flow.nextSentWave ~= c.wave or os.clock() - (flow.nextSentAt or os.clock()) >= 3 then
                 if flow.nextSentWave ~= c.wave then flow.nextAttempts = 0 end
@@ -19461,7 +19656,7 @@ return P
         return false
     end
     Hub.findDefenseGem = function(skipImmune, skipShielded)
-        if mode() ~= 'defense' or not enabled(UI.DefenseGemFirstToggle) then return nil end
+        if mode() ~= 'defense' or (not enabled(UI.DefenseGemFirstToggle) and not Hub.defenseGemOnly()) then return nil end
         return findNextEnemy(nil, {'Nearest'}, skipImmune, skipShielded, nil, 'Gem Chest')
     end
     Hub.cancelDefenseEntry = function()
@@ -19564,6 +19759,8 @@ startCombatLoop = function(mode)
                 and (not Hub.safeFarmAllowsAction or Hub.safeFarmAllowsAction("engage", mode, myGen))
                 and (not farmPresentTarget or Hub.isFarmPresentCurrent(farmPresentTarget))
                 and (mode ~= "defense" or isEcsEnemyAliveInCurrentWorld(currentTarget))
+                and (mode ~= "defense" or not Hub.isDefenseTargetAllowed or Hub.isDefenseTargetAllowed(currentTarget))
+                and (mode ~= "defense" or ownsCombatMovement())
         end
 
         while isCurrentHubSessionAlive() and CombatState.activeMode == mode and CombatState.generation == myGen do
@@ -19937,6 +20134,8 @@ startCombatLoop = function(mode)
             local defenseGem = mode == "defense" and Hub.findDefenseGem(skipImmune, skipShielded) or nil
             if defenseGem then
                 currentTarget = defenseGem
+            elseif mode == "defense" and Hub.defenseGemOnly and Hub.defenseGemOnly() then
+                currentTarget = nil
             elseif farmPresentTarget then
                 currentTarget = farmPresentTarget
             elseif targetFilter == false and not (mode == "farm" and Hub.hasFarmTargetOverride and Hub.hasFarmTargetOverride(myGen)) then
