@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Early Wave Status Fix1. Includes Auto Defeat, early waves, activity recovery, and prior Defense fixes. Run the entire bundle.
+-- Cosmic Hub v7.8.16 Raid Secret Chests v1. Includes early-wave status, Auto Defeat, recovery and prior fixes. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_early_wave_status_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_secret_chests_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -7471,6 +7471,7 @@ Hub.bindNetworkListeners = function()
     connectIncoming("Gamemode_RunReset", function(...)
         Hub.defenseInbox = nil
         if Hub.Defense and Hub.Defense.reset then Hub.Defense.reset() end
+        if Hub.resetRaidSecretChests then Hub.resetRaidSecretChests() end
         Hub.resetTowerRun(...)
     end)
     connectIncoming("Defense_Reserves", function(ids, runId)
@@ -15503,6 +15504,224 @@ local function chestPromptAnchor(prompt)
     return nil
 end
 
+-- BEGIN RAID SECRET CHEST PRIORITY
+do
+    local S={epoch=0,records={},order={},nextScanAt=0,scanCursor=0}
+    Runtime.raidSecretChests=S
+    local function finite(n)return type(n)=='number' and n==n and n>-math.huge and n<math.huge end
+    local function enabled(c)return c and c.Value==true end
+    local function context(generation)
+        local ok,c=pcall(function()
+            if not Runtime.alive or not isCurrentHubSessionAlive() or Hub.isInitializingPreferences or Hub.applyingPreferences
+                or Hub.restoringAutomaticSettings or not enabled(UI.AutoRaidToggle) or not enabled(UI.RaidChestToggle)
+                or not Hub.isCombatRunCurrent('raid',generation) or raidRuntimeState.transitioning
+                or workspace:GetAttribute('GamemodeId')~='raid' then return nil end
+            local state=ReplicatedStorage:FindFirstChild('GamemodeState')
+            local activity=state and state:GetAttribute('ActivityId')
+            local stage=state and state:GetAttribute('CurrentArena')
+            local map=getCurrentMapId()
+            local character=LocalPlayer.Character;local root=getCharacterRoot()
+            local action=Hub.actionEpoch and Hub.actionEpoch.chest
+            if type(activity)~='string' or activity=='' or not finite(stage) or stage<1 or stage%1~=0
+                or type(map)~='string' or map=='' or not character or not root or not root.Parent
+                or not root:IsDescendantOf(character) or not isFiniteVector3(root.Position) or not finite(action) then return nil end
+            return {generation=generation,state=state,activity=activity,stage=stage,map=map,world=Hub.worldCacheEpoch or 0,
+                root=root,character=character,action=action,raidToggle=UI.AutoRaidToggle,chestToggle=UI.RaidChestToggle,epoch=S.epoch}
+        end)
+        return ok and c or nil
+    end
+    Hub.isRaidSecretChestCandidate=function(prompt,identity)
+        local ok,valid,found=pcall(function()
+            local candidate,kind,native=isChestPromptCandidate(prompt,false,true,'raid')
+            if not candidate or kind~='free' or not native or (identity and (identity.model~=native.model or identity.id~=native.id))
+                or not native.model:IsA('Model') or native.model.Name~='World1Chest' or native.key~=nil
+                or native.free~=nil or native.claimants~=nil or prompt.HoldDuration~=0 then return false end
+            -- This exact unrestricted schema was captured opening in Curse City.
+            -- Extra/unknown metadata cannot silently inherit its team exception.
+            local attributes=native.model:GetAttributes()
+            if type(attributes)~='table' or attributes.ChestId~=native.id then return false end
+            for key in pairs(attributes)do if key~='ChestId' then return false end end
+            local anchor,position=chestPromptAnchor(prompt)
+            local range=prompt.MaxActivationDistance
+            if not anchor or not isFiniteVector3(position) or not finite(range) or range<=0 then return false end
+            return true,native
+        end)
+        return ok and valid==true,ok and found or nil
+    end
+    Hub.raidSecretChestPriorityApplies=function(prompt,identity)
+        return context(CombatState.generation)~=nil and Hub.isRaidSecretChestCandidate(prompt,identity)==true
+    end
+    local function current(job,needsPrompt)
+        if job.retired or job.epoch~=S.epoch or not job.index or job.index.disposed then return false end
+        local c=context(job.context.generation);local before=job.context
+        if not c or c.state~=before.state or c.activity~=before.activity or c.stage~=before.stage or c.map~=before.map
+            or c.world~=before.world or c.root~=before.root or c.character~=before.character or c.action~=before.action
+            or c.raidToggle~=before.raidToggle or c.chestToggle~=before.chestToggle then return false end
+        if needsPrompt then
+            return Hub.isRaidSecretChestCandidate(job.prompt,job.identity)==true
+                and chestPromptAnchor(job.prompt)==job.anchor and Hub.sameNativeChestIdentity(job.prompt,job.identity)
+        end
+        return true
+    end
+    local function status(text)
+        S.status=text
+        if UI.raidStatusParagraph then setParagraphText(UI.raidStatusParagraph,text)end
+    end
+    local function release(job,outcome,cooldown)
+        if job.submitting then return false end
+        if outcome=='presentation observed' or outcome=='removed' then job.entry.done=true end
+        if cooldown then job.entry.nextEligible=os.clock()+30 end
+        if S.job==job then S.job=nil;S.nextScanAt=0;S.lastOutcome=outcome end
+        return true
+    end
+    local function presentationObserved(entry,id)
+        local receipt=Hub.nativeChestReceipts and Hub.nativeChestReceipts[id]
+        return entry.lastSentAt and receipt and finite(receipt.at) and receipt.at>=entry.lastSentAt
+            and receipt.map==entry.map and receipt.worldEpoch==entry.world
+    end
+    local function completion(job)
+        if presentationObserved(job.entry,job.identity.id) then return 'presentation observed' end
+        local ok,live=pcall(function()return job.identity.model:IsDescendantOf(workspace)end)
+        if ok and live==false then return 'removed' end
+        return nil
+    end
+    local function record(identity,c)
+        local entry=S.records[identity.id]
+        if not entry then
+            entry={attempts=0,model=identity.model,map=c.map,world=c.world};S.records[identity.id]=entry;S.order[#S.order+1]=identity.id
+            while #S.order>128 do
+                local id=table.remove(S.order,1)
+                if not S.job or S.records[id]~=S.job.entry then S.records[id]=nil else S.order[#S.order+1]=id end
+            end
+        end
+        return entry
+    end
+    local function prepare(generation)
+        local job=S.job
+        if job then
+            if job.submitting then return current(job,false) and job or nil end
+            if not current(job,false) then release(job,'cancelled')
+            else
+                local outcome=completion(job)
+                if outcome then release(job,outcome)
+                elseif os.clock()>=job.deadline then release(job,'unconfirmed',true)
+                else return job end
+            end
+        end
+        if S.job then return nil end -- retired native operation still owns its lock
+        local c=context(generation)
+        if not c then return nil end
+        if S.world~=c.world or S.state~=c.state or S.activity~=c.activity or S.map~=c.map then
+            S.world,S.state,S.activity,S.map=c.world,c.state,c.activity,c.map
+            S.records,S.order,S.nextScanAt,S.scanCursor={},{},0,0
+        end
+        local now=os.clock()
+        if now<S.nextScanAt then return nil end
+        S.nextScanAt=now+.5
+        local ok,index,members=pcall(function()
+            local i=Hub.getWorkspacePromptIndex()
+            if not i or i.disposed then return nil end
+            return i,Hub.snapshotIndexMembers(i)
+        end)
+        if not ok or not index or type(members)~='table' then return nil end
+        local best,bestDistance
+        local first=S.scanCursor%math.max(1,#members)
+        local count=math.min(#members,80)
+        for offset=1,count do
+            local prompt=members[(first+offset-1)%#members+1]
+            local good,identity=Hub.isRaidSecretChestCandidate(prompt)
+            if good then
+                local entry=S.records[identity.id]
+                -- Preserve the retained attempt until late native receipts have
+                -- been reconciled, including cooldown and generation recovery.
+                if entry and presentationObserved(entry,identity.id) then entry.done=true end
+                if entry and not entry.done and entry.nextEligible and now>=entry.nextEligible then
+                    entry.attempts,entry.lastSentAt,entry.nextEligible=0,nil,nil
+                end
+                if (not entry or entry.model==identity.model) and (not entry or not entry.done)
+                    and (not entry or not entry.nextEligible or now>=entry.nextEligible) then
+                    local anchor,position=chestPromptAnchor(prompt)
+                    local distance=(c.root.Position-position).Magnitude
+                    if finite(distance) and (not bestDistance or distance<bestDistance) then
+                        best,bestDistance={prompt=prompt,identity=identity,anchor=anchor,index=index},distance
+                    end
+                end
+            end
+        end
+        S.scanCursor=(first+count)%math.max(1,#members)
+        if not best then return nil end
+        best.context,best.epoch,best.deadline=c,S.epoch,now+12
+        best.entry=record(best.identity,c)
+        if best.entry.model~=best.identity.model then return nil end -- reused identity is not fresh claim authority
+        if not current(best,true) then return nil end
+        S.job=best;return best
+    end
+    Hub.raidSecretChestHolding=function()
+        return prepare(CombatState.generation)~=nil
+    end
+    Hub.resetRaidSecretChests=function()
+        S.epoch+=1;S.records,S.order,S.nextScanAt,S.scanCursor={},{},0,0
+        if S.job then S.job.retired=true;if not S.job.submitting then S.job=nil end end
+    end
+    if type(Runtime.cleanupHandlers)=='table'then Runtime.cleanupHandlers[#Runtime.cleanupHandlers+1]=Hub.resetRaidSecretChests end
+    -- Preserve native team resolution. A current pickup only defers new automatic
+    -- requests; it never cancels/acknowledges an already-issued team request.
+    local dropGate,farmGate=Hub.gateRaidChestDropTeam,Hub.gateRaidFarmingTeam
+    if type(dropGate)=='function'then Hub.gateRaidChestDropTeam=function(...)
+        if Hub.raidSecretChestHolding() then return false,'secret_chest','Collecting secret chest; keeping current team.' end
+        return dropGate(...)
+    end end
+    if type(farmGate)=='function'then Hub.gateRaidFarmingTeam=function(...)
+        if Hub.raidSecretChestHolding() then return false,'secret_chest','Collecting secret chest; keeping current team.' end
+        return farmGate(...)
+    end end
+    Hub.tickRaidSecretChest=function(generation)
+        local job=prepare(generation)
+        if not job then return false end
+        if job.submitting then status('Secret chest request is executing; keeping current team.');return true end
+        local now=os.clock();local entry=job.entry
+        if entry.lastSentAt and now-entry.lastSentAt<3 then
+            status(string.format('Secret chest attempt %d/3; waiting for native presentation.',entry.attempts));return true
+        end
+        if entry.attempts>=3 then status('Secret chest remains unconfirmed; bounded pickup wait.');return true end
+        if not current(job,true) then status('Waiting for the secret chest native prompt.');return true end
+        job.submitting=true
+        Hub.withActionLock('chest',function(locked)
+            local function owns()
+                return locked() and S.job==job and os.clock()<job.deadline and current(job,true) and not completion(job)
+            end
+            if not owns() then return false end
+            local _,position=chestPromptAnchor(job.prompt)
+            local range=math.min(7,job.prompt.MaxActivationDistance)
+            if (job.context.root.Position-position).Magnitude>range then
+                status('Collecting secret chest; moving into native range with current team.')
+                local destination=position+Vector3.new(0,math.min(2.5,range*.5),0)
+                if not teleportCharacterTo(destination,nil,owns,false) then return false end
+                task.wait(.25)
+            end
+            local function canSubmit()
+                if not owns() then return false end
+                local anchor,at=chestPromptAnchor(job.prompt)
+                local limit=math.min(7,job.prompt.MaxActivationDistance)
+                return anchor==job.anchor and limit>0 and (job.context.root.Position-at).Magnitude<=limit
+            end
+            if not canSubmit() then return false end
+            return Hub.submitNativeChest(job.identity,canSubmit,function()
+                entry.attempts+=1;entry.lastSentAt=os.clock()
+            end)
+        end)
+        job.submitting=false
+        if not current(job,false) then release(job,'cancelled');return false end
+        local outcome=completion(job)
+        if outcome then release(job,outcome);return false end
+        if os.clock()>=job.deadline then release(job,'unconfirmed',true);return false end
+        status(entry.lastSentAt and string.format('Secret chest attempt %d/3; waiting for native presentation.',entry.attempts)
+            or'Waiting for the secret chest range/action lock; keeping current team.')
+        return true
+    end
+end
+-- END RAID SECRET CHEST PRIORITY
+
 -- v7.1 bounded diagnostics begin
 do
     -- Manual observations only. No result authority, action lock, or server request
@@ -15817,6 +16036,7 @@ Hub.hasEligibleRaidChestPrompt = function(allowKeyChests, allowFreeChests)
     for _, prompt in ipairs(Hub.snapshotIndexMembers(index)) do
         if prompt:IsDescendantOf(workspace) then
             local eligible, chestType, nativeIdentity = isChestPromptCandidate(prompt, allowKeyChests, allowFreeChests, "raid")
+            if eligible and Hub.raidSecretChestPriorityApplies(prompt, nativeIdentity) then continue end
             if eligible then
                 local attemptIdentity = Hub.chestAttemptIdentity(prompt, nativeIdentity)
                 if chestType == "key" and (not (UI.RaidKeyChestToggle and UI.RaidKeyChestToggle.Value == true)
@@ -15849,6 +16069,7 @@ Hub.performChestOpen = function(allowKeyChests, kind, stillCurrent, forceScan, s
         if not prompt:IsDescendantOf(workspace) then continue end
         local eligible, chestType, nativeIdentity = isChestPromptCandidate(prompt, allowKeyChests, allowFreeChests, kind)
         if not eligible then continue end
+        if kind == "raid" and not isManual and Hub.raidSecretChestPriorityApplies(prompt, nativeIdentity) then continue end
         if kind == "raid" and Hub.observeRaidFinishChest then Hub.observeRaidFinishChest(prompt, chestType, nativeIdentity) end
         local attemptedKeys = Hub.Suite.attemptedKeyChests
         local attemptIdentity = Hub.chestAttemptIdentity(prompt, nativeIdentity)
@@ -16061,7 +16282,7 @@ Hub.refreshRaidFinishChestTargets = function(phase, noYield)
         if not prompt:IsDescendantOf(workspace) then continue end
         local eligible, chestType, identity = isChestPromptCandidate(prompt, phase.wantKey, phase.wantFree, "raid")
         if not Hub.combatChestPhaseCurrent(phase) then return false end
-        if eligible then Hub.observeRaidFinishChest(prompt, chestType, identity) end
+        if eligible and not Hub.raidSecretChestPriorityApplies(prompt, identity) then Hub.observeRaidFinishChest(prompt, chestType, identity) end
     end
     if not Hub.combatChestPhaseCurrent(phase) then return false end
     local latest = Hub.snapshotIndexMembers(index)
@@ -20282,7 +20503,7 @@ startCombatLoop = function(mode)
         local retreatRemote = getNetworkRemote(Config.Remotes.RetreatUnits)
 
         if not Hub.isCombatRunCurrent(mode, myGen) or not (modeToggle and modeToggle.Value) then return end
-        if mode ~= "tower" and mode ~= "defense" and not (Hub.bossFarmTravelBlocked and Hub.bossFarmTravelBlocked(mode, myGen)) and not (mode == "raid" and Hub.raidDowntimeBlocksRaid and Hub.raidDowntimeBlocksRaid()) and not (mode == "raid" and Hub.raidFarmingTeamRequired and Hub.raidFarmingTeamRequired() and not Hub.isRaidFarmingTeamConfirmedForAction()) and autoAttackRemote and autoAttackRemote:IsA("RemoteEvent") then
+        if mode ~= "tower" and mode ~= "defense" and not (Hub.bossFarmTravelBlocked and Hub.bossFarmTravelBlocked(mode, myGen)) and not (mode == "raid" and Hub.raidDowntimeBlocksRaid and Hub.raidDowntimeBlocksRaid()) and not (mode == "raid" and Hub.raidFarmingTeamRequired and Hub.raidFarmingTeamRequired() and not Hub.isRaidFarmingTeamConfirmedForAction()) and not (mode == "raid" and Hub.raidSecretChestHolding and Hub.raidSecretChestHolding()) and autoAttackRemote and autoAttackRemote:IsA("RemoteEvent") then
             pcall(function() autoAttackRemote:FireServer(true) end)
         end
 
@@ -20336,6 +20557,16 @@ startCombatLoop = function(mode)
                 setParagraphText(statusParagraph, L("Aguardando uma viagem anterior terminar...", "Waiting for the previous world trip to finish..."))
                 task.wait(0.25)
                 continue
+            end
+            if mode == "raid" and Hub.tickRaidSecretChest then
+                local pickupHeld = Hub.tickRaidSecretChest(myGen)
+                if not Hub.isCombatRunCurrent(mode, myGen) or not modeToggle.Value then break end
+                if pickupHeld then
+                    currentTarget, lastEngagedPackId = nil, nil
+                    CombatState.selectedEntity, CombatState.selectedPackSource = nil, nil
+                    task.wait(0.25)
+                    continue
+                end
             end
             if mode == "farm" and Hub.tickSafeFarm and Hub.tickSafeFarm(mode, myGen, nil, statusParagraph) then
                 currentTarget, lastEngagedPackId = nil, nil
