@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Summon 50x v1. Includes Raid secret chests, Defense, early-wave status, recovery and prior fixes. Run the entire bundle.
+-- Cosmic Hub v7.8.16 Farm Controls v1. Attack Everything and saved farming-spot teleport; includes Summon 50x and prior features. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_summon_50x_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_farm_controls_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -2828,7 +2828,7 @@ end
 
 local function travelToOverworldWorld(worldId, timeoutSec)
     if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition() end
-    if Hub.raidDowntimeJob and Hub.raidDowntimeJob.kind == "bossFarm" then
+    if Hub.raidDowntimeJob and (Hub.raidDowntimeJob.kind == "bossFarm" or Hub.raidDowntimeJob.kind == "manualFarmSpot") then
         return false, L("Aguardando a viagem do chefe terminar.", "Waiting for the boss trip to finish.")
     end
     if type(worldId) ~= "string" or worldId == "" then
@@ -12148,6 +12148,11 @@ Hub.buildFarmTab = function()
         Default = false
     })
 
+    UI.AttackEverythingToggle = addHubControl(Tabs.Main, "AddToggle", "FarmAttackEverything", {
+        Title = T("Atacar Tudo", "Attack Everything"),
+        Description = T("Com Auto Farm ligado, ataca todos os inimigos do mundo atual.", "While Auto Farm is on, attack every enemy in the current world."),
+        Default = false,
+    })
     UI.AutoFarmPresentsToggle = addHubControl(Tabs.Main, "AddToggle", "AutoFarmPresents", {
         Title = T("Farm Automático de Presentes", "Auto Farm Presents"),
         Description = T("Com Auto Farm ligado, prioriza presentes no mundo atual.",
@@ -13983,6 +13988,7 @@ Hub.renderRaidFarmSpot = function()
     local text = spot and string.format("%s (%s)\nX %.2f  Y %.2f  Z %.2f",
         Config.VerifiedWorldNames[spot.worldId], spot.worldId, spot.x, spot.y, spot.z)
         or L("Nenhum local de farm salvo.", "No farming spot saved.")
+    if Hub.raidFarmSpotTeleportStatus then text ..= "\n" .. Hub.raidFarmSpotTeleportStatus end
     if Hub.raidFarmSpotSaveRejected then
         text ..= "\n" .. L("Salve em um mundo compatível com o personagem carregado.",
             "Save from a supported overworld with a loaded character.")
@@ -14009,6 +14015,95 @@ Hub.saveCurrentRaidFarmSpot = function()
     return false
 end
 
+-- BEGIN MANUAL FARM SPOT TELEPORT
+Hub.teleportToRaidFarmSpot = function()
+    local function report(ok,message)
+        Hub.raidFarmSpotTeleportStatus=message
+        if Runtime.alive and Hub.renderRaidFarmSpot then Hub.renderRaidFarmSpot()end
+        return ok,message
+    end
+    local function outsideInstance()
+        local mode=getCurrentGamemodeId()
+        if type(mode)~='string'then return false end
+        mode=string.lower(mode)
+        return mode=='overworld' or mode=='lobby'
+    end
+    local function ready()
+        return Runtime.alive and Runtime.ready==true and not Hub.isInitializingPreferences
+            and not Hub.applyingPreferences and not Hub.restoringAutomaticSettings
+            and not raidRuntimeState.transitioning and outsideInstance()
+    end
+    if not ready()then return report(false,'Teleport is available only outside instances, after loading finishes.')end
+    if Hub.raidDowntimeJob or Hub.bossFarmExcursion then
+        return report(false,'Waiting for the current world trip or boss visit to finish.')
+    end
+    local spot=Hub.getRaidFarmSpot()
+    if not spot then return report(false,'Save a valid farming spot first.')end
+    local character,root=getCharacter(),getCharacterRoot()
+    if not character or not root or not isFiniteVector3(root.Position)then
+        return report(false,'Waiting for your character to load.')
+    end
+    local from=Hub.observeOverworldWorldId(root.Position)
+    if type(from)~='string' or not Config.VerifiedWorldNames[from]then
+        return report(false,'Current world is unconfirmed; teleport was not started.')
+    end
+    local revision,generation,mode=Hub.raidFarmSpotRevision,CombatState.generation,CombatState.activeMode
+    local deadline=os.clock()+15
+    local job={kind='manualFarmSpot',thread=coroutine.running(),world=spot.worldId}
+    -- Reserve before any native lookup, streaming wait or callback can yield.
+    Hub.raidDowntimeJob=job
+    local function current()
+        if Hub.raidDowntimeJob~=job or not ready() or os.clock()>=deadline
+            or Hub.raidFarmSpotRevision~=revision or Hub.getRaidFarmSpot()~=spot
+            or CombatState.generation~=generation or CombatState.activeMode~=mode
+            or getCharacter()~=character or getCharacterRoot()~=root then return false end
+        local world=Hub.observeOverworldWorldId(root.Position)
+        return world==from or world==spot.worldId
+    end
+    local ok,moved,message=pcall(function()
+        if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition()end
+        if not current()then return false,'Saved-spot teleport was cancelled.'end
+        if from~=spot.worldId then
+            report(false,'Travelling to the saved farming world...')
+            if not current()then return false,'Saved-spot teleport was cancelled.'end
+            local remote=getNetworkRemote(Config.Remotes.OverworldTravel)
+            if not current() or not remote or not remote:IsA('RemoteFunction')then
+                return false,'World travel is unavailable; no saved-spot move was made.'
+            end
+            local invoke=remote.InvokeServer
+            if type(invoke)~='function' or not current()then return false,'Saved-spot teleport was cancelled.'end
+            local destination,reason=invoke(remote,spot.worldId)
+            if not current()then return false,'Saved-spot teleport was cancelled.'end
+            if typeof(destination)~='CFrame' or not isFiniteVector3(destination.Position)then
+                return false,'World travel was not confirmed: '..tostring(reason or destination or'no native arrival'):sub(1,180)
+            end
+            if not teleportCharacterTo(destination,nil,current,false) or not current()then
+                return false,'World arrival movement was cancelled or streaming is unavailable.'
+            end
+            while current() and Hub.observeOverworldWorldId(root.Position)~=spot.worldId do task.wait(.1)end
+        end
+        if not current() or Hub.observeOverworldWorldId(root.Position)~=spot.worldId then
+            return false,'Saved world arrival is unconfirmed; no saved-coordinate move was made.'
+        end
+        local position=Vector3.new(spot.x,spot.y,spot.z)
+        if not teleportCharacterTo(position,nil,current,false) or not current()then
+            return false,'Saved-spot movement was cancelled or streaming is unavailable.'
+        end
+        return true,'Teleported to the saved farming spot.'
+    end)
+    -- A deadline never clears an executing native source job. Only its returning
+    -- owner clears this reference, and never a replacement operation's lease.
+    local owned=Hub.raidDowntimeJob==job
+    if owned then Hub.raidDowntimeJob=nil end
+    if not ok then
+        if Hub.reportError then pcall(Hub.reportError,'manual_farm_spot',moved)end
+        moved,message=false,'Saved-spot teleport failed; check the current world and try again.'
+    end
+    if owned then return report(moved==true,message)end
+    return false,message or'Saved-spot teleport was cancelled.'
+end
+-- END MANUAL FARM SPOT TELEPORT
+
 Hub.buildRaidDowntimeControls = function()
     addHubSection(Tabs.Raid, T("Limite de Raids e Farm", "Raid Limit and Farming"))
     UI.RaidWinLimitInput = addHubControl(Tabs.Raid, "AddInput", "RaidRunVictoryLimit", {
@@ -14031,6 +14126,10 @@ Hub.buildRaidDowntimeControls = function()
     addHubControl(Tabs.Raid, "AddButton", {
         Title = T("Salvar Local de Farm Atual", "Save Current Farming Spot"),
         Callback = Hub.saveCurrentRaidFarmSpot,
+    })
+    addHubControl(Tabs.Raid, "AddButton", {
+        Title = T("Teleportar para o Local de Farm Salvo", "Teleport to Saved Farming Spot"),
+        Callback = Hub.teleportToRaidFarmSpot,
     })
     UI.RaidAllowanceStatusParagraph = addHubControl(Tabs.Raid, "AddParagraph", {
         Title = T("Progresso das Raids", "Raid Run Progress"),
@@ -19046,10 +19145,11 @@ Hub.bossFarmOwnsAttack = function()
 end
 Hub.bossFarmTravelBlocked = function(mode,generation)
     local job=Hub.raidDowntimeJob
-    return job~=nil and job.kind=="bossFarm"
+    return job~=nil and (job.kind=="bossFarm" or job.kind=="manualFarmSpot")
         and(not job.thread or coroutine.status(job.thread)~="dead")
 end
 Hub.farmBossMovementAllowed = function(mode,generation)
+    if Hub.raidDowntimeJob and Hub.raidDowntimeJob.kind=="manualFarmSpot" then return false end
     local flow=Hub.bossFarmExcursion
     if not flow or flow.mode~=mode or flow.generation~=generation then return true end
     return flow.phase=="fighting"and Hub.farmBossRunCurrent(flow,true)and flow.target~=nil
@@ -20887,7 +20987,9 @@ startCombatLoop = function(mode)
                 if #priorityMode == 0 then
                     priorityMode = { "Nearest" }
                 end
-                if Hub.hasSelectedEnemies() then
+                if UI.AttackEverythingToggle and UI.AttackEverythingToggle.Value then
+                    targetFilter = nil
+                elseif Hub.hasSelectedEnemies() then
                     targetFilter = getSelectedEnemySet()
                 else
                     targetFilter = false
@@ -21065,7 +21167,9 @@ startCombatLoop = function(mode)
                 if not hasEcsReady() then
                     noTargetMsg = L("Detecção ECS indisponível — use 'Diagnóstico do Farm'.", "ECS detection unavailable — use 'Farm Diagnostics'.")
                 elseif mode == "farm" then
-                    if not Hub.hasSelectedEnemies() and Hub.farmPresentsEnabled and Hub.farmPresentsEnabled() then
+                    if UI.AttackEverythingToggle and UI.AttackEverythingToggle.Value then
+                        noTargetMsg = "Waiting for enemies in the current world..."
+                    elseif not Hub.hasSelectedEnemies() and Hub.farmPresentsEnabled and Hub.farmPresentsEnabled() then
                         noTargetMsg = L("Aguardando presentes no mundo atual...", "Waiting for gifts in the current world...")
                     elseif not Hub.hasSelectedEnemies() then
                         noTargetMsg = L("Nenhum inimigo selecionado. Selecione no dropdown acima para iniciar o farm.", "No enemies selected. Select enemies in the dropdown above to start farming.")
