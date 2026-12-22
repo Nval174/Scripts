@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Farm Explore v1. Explore When Idle, Desert Race saved spot support, Attack Everything and prior features. Run the entire bundle.
+-- Cosmic Hub v7.8.16 Visuals Performance v1. Background FPS, coalesced graphics scans, launch visibility, remappable toggle, Black Screen/Resume and Explore status fix. Run the full bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_farm_explore_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_visuals_perf_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -10322,6 +10322,7 @@ Hub.potatoGraphics = {
     processed = setmetatable({}, { __mode = "k" }),
 }
 Hub.graphicsQueue = { items = {}, head = 1, queued = setmetatable({}, { __mode = "k" }), running = false }
+Hub.graphicsSeedJobs = {}
 
 Hub.protectInteractiveVisuals = function(inst)
     local cur, depth = inst, 0
@@ -10404,7 +10405,7 @@ Hub.applyGraphicsInstance = function(inst)
 end
 
 Hub.enqueueGraphicsInstance = function(inst)
-    if not (vfxOptimizerState.enabled or Hub.potatoGraphics.enabled) then return end
+    if not Runtime.alive or not (vfxOptimizerState.enabled or Hub.potatoGraphics.enabled) then return end
     -- Ignore scripts, remotes, UI, prompts, and physics/interaction components.
     if not (inst:IsA("BasePart") or inst:IsA("Decal") or inst:IsA("Texture")
         or inst:IsA("SpecialMesh") or inst:IsA("SurfaceAppearance") or Hub.shouldStripVfxInstance(inst)) then return end
@@ -10433,22 +10434,41 @@ Hub.enqueueGraphicsInstance = function(inst)
 end
 
 Hub.seedGraphicsTree = function(root)
-    task.spawn(function()
-        local queue, head = { root }, 1
-        local slice = { at = os.clock(), count = 0 }
-        while head <= #queue and Runtime.alive and (vfxOptimizerState.enabled or Hub.potatoGraphics.enabled) do
-            local parent = queue[head]
-            queue[head] = false
-            head = head + 1
-            if parent == root or parent:IsDescendantOf(root) then
-                for _, inst in ipairs(parent:GetChildren()) do
-                    Hub.enqueueGraphicsInstance(inst)
-                    queue[#queue + 1] = inst
-                    Hub.workSlice(slice)
+    if not Runtime.alive or not (vfxOptimizerState.enabled or Hub.potatoGraphics.enabled) then return end
+    local existing = Hub.graphicsSeedJobs[root]
+    if existing then
+        -- Requests queued before the first slice merge into that pass.
+        if existing.started then existing.requested = existing.requested + 1 end
+        return
+    end
+    local job = { requested = 1, started = false }
+    Hub.graphicsSeedJobs[root] = job
+    task.defer(function()
+        while Runtime.alive and Hub.graphicsSeedJobs[root] == job
+            and (vfxOptimizerState.enabled or Hub.potatoGraphics.enabled) do
+            job.started = true
+            local revision = job.requested
+            local queue, head = { root }, 1
+            local slice = { at = os.clock(), count = 0 }
+            while head <= #queue and Runtime.alive and Hub.graphicsSeedJobs[root] == job
+                and (vfxOptimizerState.enabled or Hub.potatoGraphics.enabled) do
+                local parent = queue[head]
+                queue[head] = false
+                head = head + 1
+                if parent == root or parent:IsDescendantOf(root) then
+                    for _, inst in ipairs(parent:GetChildren()) do
+                        if not Runtime.alive or Hub.graphicsSeedJobs[root] ~= job
+                            or not (vfxOptimizerState.enabled or Hub.potatoGraphics.enabled) then break end
+                        Hub.enqueueGraphicsInstance(inst)
+                        queue[#queue + 1] = inst
+                        Hub.workSlice(slice)
+                    end
                 end
+                Hub.workSlice(slice)
             end
-            Hub.workSlice(slice)
+            if revision == job.requested then break end
         end
+        if Hub.graphicsSeedJobs[root] == job then Hub.graphicsSeedJobs[root] = nil end
     end)
 end
 
@@ -10464,9 +10484,16 @@ Hub.startGraphicsUpdates = function()
 end
 
 Hub.stopGraphicsUpdatesIfUnused = function()
-    if vfxOptimizerState.enabled or Hub.potatoGraphics.enabled or not Hub.graphicsConnections then return end
-    for _, connection in ipairs(Hub.graphicsConnections) do Runtime.disconnect(connection) end
-    Hub.graphicsConnections = nil
+    if vfxOptimizerState.enabled or Hub.potatoGraphics.enabled then return end
+    table.clear(Hub.graphicsSeedJobs)
+    local queue = Hub.graphicsQueue
+    table.clear(queue.items)
+    queue.head = 1
+    queue.queued = setmetatable({}, { __mode = "k" })
+    if Hub.graphicsConnections then
+        for _, connection in ipairs(Hub.graphicsConnections) do Runtime.disconnect(connection) end
+        Hub.graphicsConnections = nil
+    end
 end
 
 Hub.setVfxOptimizationEnabled = function(enable)
@@ -11442,6 +11469,155 @@ end
 
 
 -- Botão Flutuante Arrastável (Suporte Mobile Touch & PC) para Abrir / Minimizar a Interface Cosmic Hub
+-- BEGIN COSMIC UI PRESENTATION
+Hub.uiPresentation = { blackActive = false, launchApplied = false, toggleKey = "LeftControl" }
+Hub.restorePresentationSnapshot = function()
+    local saved = Hub.uiPresentation.snapshot
+    if not saved then return end
+    if saved.gui then pcall(function() saved.gui.Enabled = saved.guiEnabled end) end
+    if saved.float then pcall(function() saved.float.Enabled = saved.floatEnabled end)
+    elseif Hub.floatingToggleGui then pcall(function() Hub.floatingToggleGui.Enabled = true end) end
+    if saved.root then pcall(function() saved.root.Visible = saved.visible; Window.Minimized = saved.minimized end) end
+    Hub.uiPresentation.snapshot = nil
+end
+Hub.setBlackScreen = function(enabled)
+    local state = Hub.uiPresentation
+    if not enabled then
+        if state.overlay then pcall(function() state.overlay.Enabled = false end) end
+        state.blackActive = false
+        Hub.restorePresentationSnapshot()
+        return true
+    end
+    if not Runtime.alive then return false end
+    if state.blackActive then return true end
+    if not state.overlay or not state.overlay.Parent then
+        local overlay, connection
+        local ok, err = pcall(function()
+            local host = Hub.resolveScreenGuiHost()
+            assert(host, "No screen GUI host available")
+            overlay = Instance.new("ScreenGui")
+            overlay.Name = "CosmicHubBlackScreen"
+            overlay.Enabled = false
+            overlay.ResetOnSpawn = false
+            overlay.IgnoreGuiInset = true
+            overlay.DisplayOrder = 2147483647
+            overlay.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+            local cover = Instance.new("Frame")
+            cover.Name = "BlackCover"
+            cover.Size = UDim2.fromScale(1, 1)
+            cover.Position = UDim2.fromScale(0, 0)
+            cover.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+            cover.BackgroundTransparency = 0
+            cover.BorderSizePixel = 0
+            cover.Active = true
+            cover.ZIndex = 1
+            cover.Parent = overlay
+            local resume = Instance.new("TextButton")
+            resume.Name = "Resume"
+            resume.Text = "Resume"
+            resume.AnchorPoint = Vector2.new(0.5, 0.5)
+            resume.Position = UDim2.fromScale(0.5, 0.5)
+            resume.Size = UDim2.fromOffset(180, 46)
+            resume.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
+            resume.TextColor3 = Color3.fromRGB(255, 255, 255)
+            resume.TextSize = 18
+            resume.Font = Enum.Font.GothamBold
+            resume.BorderSizePixel = 0
+            resume.Modal = true
+            resume.ZIndex = 2
+            resume.Parent = cover
+            connection = Runtime.connect(resume.Activated, function() Hub.setBlackScreen(false) end, true)
+            assert(connection, "Resume connection unavailable")
+            overlay.Parent = host
+            state.overlay, state.cover, state.resume, state.resumeConnection = overlay, cover, resume, connection
+        end)
+        if not ok then
+            if connection then Runtime.disconnect(connection) end
+            if overlay then pcall(function() overlay:Destroy() end) end
+            state.overlay, state.cover, state.resume, state.resumeConnection = nil, nil, nil, nil
+            Fluent:Notify({ Title = "Black Screen", Content = tostring(err), Duration = 5 })
+            return false
+        end
+    end
+    local ok, err = pcall(function()
+        local root, gui, floating = Window.Root, Fluent.GUI, Hub.floatingToggleGui
+        state.snapshot = {
+            root = root, visible = root and root.Visible, minimized = Window.Minimized,
+            gui = gui, guiEnabled = gui and gui.Enabled,
+            float = floating, floatEnabled = floating and floating.Enabled,
+        }
+        state.overlay.Enabled = true
+        if root then root.Visible = false; Window.Minimized = true end
+        if gui then gui.Enabled = false end
+        if floating then floating.Enabled = false end
+        state.blackActive = true
+    end)
+    if not ok then
+        Hub.setBlackScreen(false)
+        Fluent:Notify({ Title = "Black Screen", Content = tostring(err), Duration = 5 })
+        return false
+    end
+    return true
+end
+Hub.nativeUiMinimize = Window.Minimize
+Hub.guardedUiMinimize = function(self, ...)
+    if Hub.uiPresentation.blackActive then return end
+    return Hub.nativeUiMinimize(self, ...)
+end
+Window.Minimize = Hub.guardedUiMinimize
+Hub.buildPresentationSettings = function(settingsTab)
+    UI.HideHubOnLaunchToggle = addHubControl(settingsTab, "AddToggle", "CosmicHideOnLaunch", {
+        Title = T("Ocultar Hub ao Iniciar", "Hide Hub on Launch"), Default = false,
+        Description = T("Na próxima execução, minimiza o hub. Use sua tecla ou o botão lateral para abrir.", "On the next launch, minimizes the hub. Use your toggle key or the side button to reopen."),
+    })
+    local keys = {}
+    for _, key in ipairs(Enum.KeyCode:GetEnumItems()) do
+        if key ~= Enum.KeyCode.Unknown then keys[#keys + 1] = key.Name end
+    end
+    table.sort(keys)
+    local defaultIndex = table.find(keys, "LeftControl")
+    if defaultIndex then table.remove(keys, defaultIndex); table.insert(keys, 1, "LeftControl") end
+    Hub.hubToggleKeys = keys
+    UI.HubToggleKeyDropdown = addHubControl(settingsTab, "AddDropdown", "CosmicToggleKey", {
+        Title = T("Tecla para Abrir / Ocultar Hub", "Toggle Hub Key"), Values = keys, Default = "LeftControl", Multi = false,
+        Description = T("Altera a tecla do hub; o botão lateral continua disponível.", "Changes the hub toggle key; the side button remains available."),
+    })
+    UI.HubToggleKeyDropdown:OnChanged(function(value)
+        if type(value) ~= "string" or not table.find(keys, value) then return end
+        local ok, key = pcall(function() return Enum.KeyCode[value] end)
+        if ok and key and key ~= Enum.KeyCode.Unknown then
+            Hub.uiPresentation.toggleKey = value
+            Fluent.MinimizeKey = key
+        end
+    end)
+end
+Hub.buildBlackScreenControl = function(visualsTab)
+    UI.BlackScreenButton = addHubControl(visualsTab, "AddButton", {
+        Title = T("Tela Preta", "Black Screen"),
+        Description = T("Cobre jogo e hub; automações continuam. Clique Resume para voltar.", "Covers the game and hub while automation continues. Click Resume to return."),
+        Callback = function() Hub.setBlackScreen(true) end,
+    })
+end
+Hub.applyLaunchVisibility = function()
+    local state = Hub.uiPresentation
+    if state.launchApplied or not Runtime.alive or not Runtime.ready or Hub.isInitializingPreferences then return false end
+    if UI.HideHubOnLaunchToggle and UI.HideHubOnLaunchToggle.Value then
+        local ok = pcall(function() Window.Root.Visible = false; Window.Minimized = true end)
+        if not ok then return false end
+    end
+    state.launchApplied = true
+    return true
+end
+Runtime.cleanupHandlers[#Runtime.cleanupHandlers + 1] = function()
+    Hub.setBlackScreen(false)
+    local state = Hub.uiPresentation
+    if state.resumeConnection then Runtime.disconnect(state.resumeConnection) end
+    if state.overlay then pcall(function() state.overlay:Destroy() end) end
+    state.overlay, state.cover, state.resume, state.resumeConnection = nil, nil, nil, nil
+    if Window.Minimize == Hub.guardedUiMinimize then Window.Minimize = Hub.nativeUiMinimize end
+end
+-- END COSMIC UI PRESENTATION
+
 Hub.createMobileFloatingLogoButton = function()
     local host = Hub.resolveScreenGuiHost()
     if not host then
@@ -11458,6 +11634,8 @@ Hub.createMobileFloatingLogoButton = function()
     floatGui.ResetOnSpawn = false
     floatGui.IgnoreGuiInset = true
     floatGui.DisplayOrder = 999998
+    Hub.floatingToggleGui = floatGui
+    floatGui.Enabled = not Hub.uiPresentation.blackActive
     floatGui.Parent = host
 
     local btn = Instance.new("ImageButton")
@@ -13220,15 +13398,61 @@ Hub.buildVisualsTab = function()
     })
 
     addHubSection(Tabs.Visuals, T("Limitador de FPS", "FPS Limiter"))
-    Hub.fpsLimit = 60
+    Hub.fpsLimit, Hub.backgroundFpsLimit = 60, 15
+    Hub.fpsState = { focus = nil, owned = false, closing = false }
+    Hub.fpsStatus = function(message)
+        Hub.fpsState.status = message
+        if UI.FpsStatusParagraph then pcall(UI.FpsStatusParagraph.SetDesc, UI.FpsStatusParagraph, message) end
+    end
+    Hub.captureOriginalFpsCap = function()
+        if Hub.originalFpsCap ~= nil then return true end
+        if Hub.fpsState.owned or typeof(getfpscap) ~= "function" then return false end
+        local ok, cap = pcall(getfpscap)
+        if not ok or type(cap) ~= "number" or cap ~= cap or cap < 0 or cap == math.huge then return false end
+        Hub.originalFpsCap = cap
+        return true
+    end
     Hub.applyFpsLimit = function(enabled)
-        if typeof(setfpscap) ~= "function" then return false, L("O executor não oferece setfpscap.", "The executor does not provide setfpscap.") end
-        if Hub.originalFpsCap == nil and typeof(getfpscap) == "function" then
-            local ok, cap = pcall(getfpscap)
-            if ok and type(cap) == "number" then Hub.originalFpsCap = cap end
+        local state = Hub.fpsState
+        if state.closing then return false, "FPS controller is closing." end
+        local background = UI.BackgroundFpsToggle and UI.BackgroundFpsToggle.Value == true
+        if not enabled and not background and not state.owned then
+            Hub.fpsStatus(L("Limitadores de FPS desligados.", "FPS limiters are OFF."))
+            return true
         end
-        local value = enabled and math.clamp(Hub.fpsLimit, 5, 360) or (Hub.originalFpsCap or 0)
-        return pcall(setfpscap, value)
+        if typeof(setfpscap) ~= "function" then return false, L("O executor não oferece setfpscap.", "The executor does not provide setfpscap.") end
+        Hub.captureOriginalFpsCap()
+        local normal = enabled and math.clamp(Hub.fpsLimit, 5, 360) or (Hub.originalFpsCap or 0)
+        if background and state.focus == nil and not enabled and not state.owned then
+            Hub.fpsStatus(L("Aguardando uma mudança de foco do Roblox.", "Waiting for a Roblox focus change."))
+            return true
+        end
+        local target = normal
+        if background and state.focus == false then
+            target = math.clamp(Hub.backgroundFpsLimit, 5, 60)
+            if normal > 0 then target = math.min(normal, target) end
+        end
+        if state.lastApplied ~= target then
+            -- A throwing executor call can still have changed the cap.
+            state.owned = true
+            local ok, err = pcall(setfpscap, target)
+            if not ok then
+                state.lastApplied, state.lastError = nil, tostring(err)
+                Hub.fpsStatus(L("Falha ao aplicar FPS: ", "Could not apply FPS cap: ") .. tostring(err))
+                return false, err
+            end
+            state.lastApplied, state.lastError = target, nil
+        end
+        state.owned = enabled or background
+        if background and state.focus == nil then
+            Hub.fpsStatus(L("Aguardando uma mudança de foco do Roblox.", "Waiting for a Roblox focus change."))
+        elseif background and state.focus == false then
+            Hub.fpsStatus(L("Em segundo plano: ", "Background: ") .. tostring(target) .. " FPS")
+        else
+            Hub.fpsStatus(target == 0 and L("Limite original restaurado: ilimitado.", "Original cap restored: unlimited.")
+                or (L("Limite normal: ", "Normal cap: ") .. tostring(target) .. " FPS"))
+        end
+        return true
     end
     UI.FpsLimiterToggle = addHubControl(Tabs.Visuals, "AddToggle", "FpsLimiterEnabled", {
         Title = T("Ativar Limitador de FPS", "Enable FPS Limiter"), Default = false,
@@ -13237,10 +13461,46 @@ Hub.buildVisualsTab = function()
     UI.FpsLimitSlider = addHubControl(Tabs.Visuals, "AddSlider", "FpsLimitValue", {
         Title = T("Limite de FPS (5–360)", "FPS Limit (5–360)"), Default = 60, Min = 5, Max = 360, Rounding = 0,
         Callback = function(value)
-            Hub.fpsLimit = math.clamp(math.floor(tonumber(value) or 60), 5, 360)
-            if UI.FpsLimiterToggle.Value then Hub.applyFpsLimit(true) end
+            local n = tonumber(value)
+            Hub.fpsLimit = math.clamp(math.floor(n and n == n and n ~= math.huge and n ~= -math.huge and n or 60), 5, 360)
+            if UI.FpsLimiterToggle.Value or (UI.BackgroundFpsToggle and UI.BackgroundFpsToggle.Value) then Hub.applyFpsLimit(UI.FpsLimiterToggle.Value) end
         end,
     })
+    UI.BackgroundFpsToggle = addHubControl(Tabs.Visuals, "AddToggle", "BackgroundFpsLimiterEnabled", {
+        Title = T("Limitador de FPS em Segundo Plano", "Background FPS Limiter"), Default = false,
+        Description = T("Reduz FPS quando o Roblox perde foco e restaura o limite normal ao voltar. Requer leitura do limite original.", "Lowers FPS when Roblox loses focus and restores the normal cap when you return. Requires reading the original cap."),
+    })
+    UI.BackgroundFpsSlider = addHubControl(Tabs.Visuals, "AddSlider", "BackgroundFpsLimitValue", {
+        Title = T("FPS em Segundo Plano (5–60)", "Background FPS (5–60)"), Default = 15, Min = 5, Max = 60, Rounding = 0,
+        Callback = function(value)
+            local n = tonumber(value)
+            Hub.backgroundFpsLimit = math.clamp(math.floor(n and n == n and n ~= math.huge and n ~= -math.huge and n or 15), 5, 60)
+            if UI.BackgroundFpsToggle.Value then Hub.applyFpsLimit(UI.FpsLimiterToggle.Value) end
+        end,
+    })
+    UI.FpsStatusParagraph = addHubControl(Tabs.Visuals, "AddParagraph", {
+        Title = T("Status do Limitador de FPS", "FPS Limiter Status"),
+        Content = T("Limitadores de FPS desligados.", "FPS limiters are OFF."),
+    })
+    Hub.fpsState.focusConnections = {}
+    Hub.fpsState.focusReady = pcall(function()
+        local focused, released = UserInputService.WindowFocused, UserInputService.WindowFocusReleased
+        assert(focused and released, "Roblox focus events unavailable")
+        local function observed(value)
+            if not Runtime.alive or Hub.fpsState.closing then return end
+            Hub.fpsState.focus = value
+            if UI.BackgroundFpsToggle.Value then Hub.applyFpsLimit(UI.FpsLimiterToggle.Value) end
+        end
+        local a = Runtime.connect(focused, function() observed(true) end, true)
+        if a then table.insert(Hub.fpsState.focusConnections, a) end
+        local b = Runtime.connect(released, function() observed(false) end, true)
+        if b then table.insert(Hub.fpsState.focusConnections, b) end
+        assert(a and b, "Roblox focus subscriptions unavailable")
+    end)
+    if not Hub.fpsState.focusReady then
+        for _, connection in ipairs(Hub.fpsState.focusConnections) do Runtime.disconnect(connection) end
+        table.clear(Hub.fpsState.focusConnections)
+    end
     UI.FpsLimiterToggle:OnChanged(function()
         local ok, err = Hub.applyFpsLimit(UI.FpsLimiterToggle.Value)
         if not ok and UI.FpsLimiterToggle.Value then
@@ -13248,9 +13508,32 @@ Hub.buildVisualsTab = function()
             Fluent:Notify({ Title = "FPS", Content = tostring(err), Duration = 5 })
         end
     end)
+    UI.BackgroundFpsToggle:OnChanged(function()
+        if UI.BackgroundFpsToggle.Value then
+            local reason
+            if not Hub.fpsState.focusReady then reason = L("Eventos de foco indisponíveis.", "Roblox focus events are unavailable.")
+            elseif typeof(setfpscap) ~= "function" then reason = L("O executor não oferece setfpscap.", "The executor does not provide setfpscap.")
+            elseif not Hub.captureOriginalFpsCap() then reason = L("Não foi possível ler o limite original de FPS; segundo plano permanece desligado.", "Could not read the original FPS cap; background limiting remains OFF.") end
+            if reason then
+                UI.BackgroundFpsToggle:SetValue(false)
+                Hub.fpsStatus(reason)
+                Fluent:Notify({ Title = "FPS", Content = reason, Duration = 5 })
+                return
+            end
+        end
+        Hub.applyFpsLimit(UI.FpsLimiterToggle.Value)
+    end)
     Runtime.cleanupHandlers[#Runtime.cleanupHandlers + 1] = function()
-        if UI.FpsLimiterToggle.Value then Hub.applyFpsLimit(false) end
+        local state = Hub.fpsState
+        state.closing = true
+        for _, connection in ipairs(state.focusConnections) do Runtime.disconnect(connection) end
+        table.clear(state.focusConnections)
+        if state.owned and typeof(setfpscap) == "function" then
+            local ok, err = pcall(setfpscap, Hub.originalFpsCap or 0)
+            if ok then state.owned, state.lastApplied = false, Hub.originalFpsCap or 0 else state.lastError = tostring(err) end
+        end
     end
+    Hub.buildBlackScreenControl(Tabs.Visuals)
     Hub.allowDescriptions = nil
 end
 Hub.buildVisualsTab()
@@ -18059,6 +18342,7 @@ local function buildSettingsTab()
 
     -- Seção 1: Interface
     addHubSection(Tabs.Settings, T("Interface", "Interface"))
+    Hub.buildPresentationSettings(Tabs.Settings)
 
     local preferredLanguage = addHubControl(Tabs.Settings, "AddDropdown", "CosmicHubLanguage", {
         Title = T("Idioma", "Language"),
@@ -20595,8 +20879,8 @@ do
   if not Runtime.alive or Runtime.ready~=true or Hub.isInitializingPreferences or Hub.applyingPreferences or Hub.restoringAutomaticSettings
    or not(UI.FarmExploreToggle and UI.FarmExploreToggle.Value and UI.AutoFarmToggle and UI.AutoFarmToggle.Value)
    or not Hub.isCombatRunCurrent('farm',generation)or getCurrentGamemodeId()~='overworld'
-   or raidRuntimeState.transitioning or Hub.raidDowntimeJob or Hub.bossFarmExcursion
-   or(UI.SafeFarmToggle and UI.SafeFarmToggle.Value)then return nil end
+   or raidRuntimeState.transitioning or Hub.raidDowntimeJob or Hub.bossFarmExcursion then return nil end
+  if UI.SafeFarmToggle and UI.SafeFarmToggle.Value then return nil,'Explore When Idle paused: Safe Farm is ON.' end
   local character,root=getCharacter(),getCharacterRoot()
   if not character or not root or not isFiniteVector3(root.Position)then return nil end
   local world=Hub.observeOverworldWorldId(root.Position)
@@ -20683,9 +20967,10 @@ do
   w.areas[#w.areas+1]={position=position,names={name},source='observed live current-world enemy'};return true
  end
  Hub.tickFarmExplore=function(generation,filter,skipImmune)
-  local c=context(generation)
+  local c,pauseReason=context(generation)
   if not c or filter==false or signature(filter)~=c.filter then
    for _,w in pairs(S.worlds)do w.idleSince,w.idleScope,w.lastCheckedAt=nil,nil,nil end
+   if pauseReason then return status(false,pauseReason)end
    return false
   end
   if S.job then
@@ -21801,6 +22086,7 @@ end)
 
 -- Set only after controls and background workers have initialized successfully.
 Runtime.ready = true
+Hub.applyLaunchVisibility()
 Hub.syncActivityWatchdogSettings()
 warn("[Cosmic test] Initialization complete.")
 ]=]
