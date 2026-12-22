@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Raid Secret Chests v1. Includes early-wave status, Auto Defeat, recovery and prior fixes. Run the entire bundle.
+-- Cosmic Hub v7.8.16 Summon 50x v1. Includes Raid secret chests, Defense, early-wave status, recovery and prior fixes. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_secret_chests_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_summon_50x_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -14495,9 +14495,9 @@ local function buildSummonsTab()
         Default = false,
     })
 
-    local AUTO_SUMMON_QTY_CHOICES = { "Max unlocked (Auto)", "10x", "1x" }
+    local AUTO_SUMMON_QTY_CHOICES = { "Max unlocked (Auto)", "50x", "10x", "1x" }
     local initialSummonLimit = Hub.readSummonState().maxCount
-    if initialSummonLimit and initialSummonLimit~=1 and initialSummonLimit~=10 then table.insert(AUTO_SUMMON_QTY_CHOICES,2,initialSummonLimit.."x") end
+    if initialSummonLimit and initialSummonLimit~=1 and initialSummonLimit~=10 and initialSummonLimit~=50 then table.insert(AUTO_SUMMON_QTY_CHOICES,2,initialSummonLimit.."x") end
     local autoSummonQty = "10x"
 
     UI.AutoSummonAmountDropdown = addHubControl(Tabs.Summons, "AddDropdown", "AutoSummonAmountSelect", {
@@ -14720,13 +14720,13 @@ local function buildSummonsTab()
         banners,bannerTitles,bannerByTitle=nextBanners,nextTitles,nextMap
         local selected=UI.AutoSummonAmountDropdown.Value
         local choices={"Max unlocked (Auto)"}
-        if native.maxCount and native.maxCount~=1 and native.maxCount~=10 then choices[#choices+1]=native.maxCount.."x"end
+        if native.maxCount and native.maxCount~=1 and native.maxCount~=10 and native.maxCount~=50 then choices[#choices+1]=native.maxCount.."x"end
         local amountPending=Hub.pendingSettingsControls and Hub.pendingSettingsControls.AutoSummonAmountSelect
         for _,value in ipairs({selected or"",amountPending and amountPending.value or""})do
             local count=type(value)=="string"and Hub.summonPositiveInteger(value:match("^(%d+)x$"))or nil
-            if count and count~=1 and count~=10 and not table.find(choices,value)then choices[#choices+1]=value end
+            if count and count~=1 and count~=10 and count~=50 and not table.find(choices,value)then choices[#choices+1]=value end
         end
-        choices[#choices+1],choices[#choices+2]="10x","1x"
+        choices[#choices+1],choices[#choices+2],choices[#choices+3]="50x","10x","1x"
         if Hub.summonUiNeedsRetry or not Hub.sameControlValue(UI.AutoSummonAmountDropdown.Values,choices)then
             uiUpdate(function()UI.AutoSummonAmountDropdown:SetValues(choices,selected)end)
         end
