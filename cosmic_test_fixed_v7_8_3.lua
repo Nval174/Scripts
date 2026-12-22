@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Farm Controls v1. Attack Everything and saved farming-spot teleport; includes Summon 50x and prior features. Run the entire bundle.
+-- Cosmic Hub v7.8.16 Farm Explore v1. Explore When Idle, Desert Race saved spot support, Attack Everything and prior features. Run the entire bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_farm_controls_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_farm_explore_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -1269,6 +1269,7 @@ local Config = {
         ninja = "Land of Ninjas",
         city = "Curse City",
         ant = "Ant Invasion",
+        desert = "Desert Race",
     },
 
     VerifiedRaids = {
@@ -12148,6 +12149,11 @@ Hub.buildFarmTab = function()
         Default = false
     })
 
+    UI.FarmExploreToggle = addHubControl(Tabs.Main, "AddToggle", "FarmExploreWhenIdle", {
+        Title = T("Explorar Quando Ocioso", "Explore When Idle"),
+        Description = T("Com Auto Farm ligado, visita áreas conhecidas quando não há inimigos elegíveis. Pausa com Safe Farm.", "While Auto Farm is on, visit known areas when no matching enemies are available. Pauses with Safe Farm."),
+        Default = false,
+    })
     UI.AttackEverythingToggle = addHubControl(Tabs.Main, "AddToggle", "FarmAttackEverything", {
         Title = T("Atacar Tudo", "Attack Everything"),
         Description = T("Com Auto Farm ligado, ataca todos os inimigos do mundo atual.", "While Auto Farm is on, attack every enemy in the current world."),
@@ -13997,6 +14003,7 @@ Hub.renderRaidFarmSpot = function()
 end
 
 Hub.saveCurrentRaidFarmSpot = function()
+    Hub.raidFarmSpotTeleportStatus = nil
     local mode = string.lower(getCurrentGamemodeId() or "")
     if (mode == "overworld" or mode == "lobby") and not raidRuntimeState.transitioning and not Hub.raidDowntimeJob then
         local root = getCharacterRoot()
@@ -20558,6 +20565,179 @@ return P
 end
 -- END v7.8.16 DEFENSE RUNTIME
 
+-- BEGIN FARM IDLE EXPLORATION
+do
+ local seeds = {
+ desert={
+  {x=-384.3262939453125,y=111.72451782226562,z=16744.7109375,names={"Swarm Rider","Dune Runner"}},
+  {x=-388.3838195800781,y=111.5,z=16140.6884765625,names={"Swarm Rider","Raptor Outlaw","Desert Bandit","Dune Runner"}},
+  {x=-56.536376953125,y=53.29430389404297,z=16012.45703125,names={"Raptor Outlaw","Desert Bandit","Swarm Rider","Dune Runner"}},
+  {x=-616.44287109375,y=111.58832550048828,z=15835.2265625,names={"Swarm Rider","Desert Bandit","Raptor Outlaw","Dune Runner"}},
+  {x=182.89404296875,y=110,z=15705.58984375,names={"Swarm Rider","Raptor Outlaw","Desert Bandit","Dune Runner"}},
+  {x=-51.5257568359375,y=111.42695617675781,z=15386.4736328125,names={"Raptor Outlaw","Swarm Rider","Desert Bandit"}},
+  {x=-187.73532104492188,y=111.44702911376953,z=15213.84375,names={"Desert Bandit","Raptor Outlaw","Swarm Rider"}},
+  {x=-699,y=111.5,z=16330,names={"Swarm Rider"}},
+ },
+}
+
+ local S={worlds={},order={},nextMoveAt=0}
+ Runtime.farmExplore=S
+ local function signature(filter)
+  if filter==nil then return'all'end;if filter==false then return'none'end
+  local names={};for name,on in pairs(filter)do if on and type(name)=='string'then names[#names+1]=name end end;table.sort(names)
+  local out={};for _,name in ipairs(names)do out[#out+1]=#name..':'..name end;return table.concat(out,'|')
+ end
+ local function effectiveFilter()
+  if UI.AttackEverythingToggle and UI.AttackEverythingToggle.Value then return nil end
+  local selected=getSelectedEnemySet();return next(selected)and selected or false
+ end
+ local function context(generation)
+  if not Runtime.alive or Runtime.ready~=true or Hub.isInitializingPreferences or Hub.applyingPreferences or Hub.restoringAutomaticSettings
+   or not(UI.FarmExploreToggle and UI.FarmExploreToggle.Value and UI.AutoFarmToggle and UI.AutoFarmToggle.Value)
+   or not Hub.isCombatRunCurrent('farm',generation)or getCurrentGamemodeId()~='overworld'
+   or raidRuntimeState.transitioning or Hub.raidDowntimeJob or Hub.bossFarmExcursion
+   or(UI.SafeFarmToggle and UI.SafeFarmToggle.Value)then return nil end
+  local character,root=getCharacter(),getCharacterRoot()
+  if not character or not root or not isFiniteVector3(root.Position)then return nil end
+  local world=Hub.observeOverworldWorldId(root.Position)
+  if type(world)~='string'or world==''or #world>128 then return nil end
+  return{generation=generation,character=character,root=root,world=world,epoch=Hub.worldCacheEpoch or 0,
+   toggle=UI.FarmExploreToggle,farmToggle=UI.AutoFarmToggle,filter=signature(effectiveFilter()),
+   immuneToggle=UI.SkipImmuneToggle,immuneValue=UI.SkipImmuneToggle and UI.SkipImmuneToggle.Value}
+ end
+ local function sameScope(n,c)
+  return n and c and n.generation==c.generation and n.character==c.character and n.root==c.root and n.world==c.world and n.epoch==c.epoch
+   and n.toggle==c.toggle and n.farmToggle==c.farmToggle and n.filter==c.filter
+   and n.immuneToggle==c.immuneToggle and n.immuneValue==c.immuneValue
+ end
+ local function same(c)return sameScope(context(c.generation),c)end
+ local function state(world)
+  local w=S.worlds[world]
+  if w then return w end
+  w={areas={}};S.worlds[world]=w;S.order[#S.order+1]=world
+  while #S.order>8 do S.worlds[table.remove(S.order,1)]=nil end
+  for _,a in ipairs(seeds[world]or{})do
+   w.areas[#w.areas+1]={position=Vector3.new(a.x,a.y,a.z),names=table.clone(a.names),source='supplied live observation'}
+  end
+  return w
+ end
+ local function status(held,message)
+  if message then S.status=message;setParagraphText(UI.farmStatusParagraph,message)end
+  return held,message
+ end
+ -- This query proves only whether an eligible matching enemy is observed now.
+ -- Any failed/partial read resets the empty interval and cannot authorize a move.
+ local function availability(filter,skipImmune)
+  if not hasEcsReady()or not Components.OtherWorld or not Components.Dying or not Components.KnockedOut then return nil end
+  local ok,result=pcall(function()
+   local count=0;local iter=ecsWorld:query(Components.Team,Components.DisplayName,Components.Position)
+   for ent,team,name,position in iter do
+    count+=1;if count>512 then return nil end
+    if type(team)~='string'then return nil end
+    if teamIsEnemy(team)then
+     local other=ecsWorld:has(ent,Components.OtherWorld)
+     if type(other)~='boolean'then return nil end
+     if other then continue end
+     if type(name)~='string'or #name>256 or not name:find('%S')then return nil end
+     if not matchesEnemyTarget(name,filter)then continue end
+     local dying,knocked=ecsWorld:has(ent,Components.Dying),ecsWorld:has(ent,Components.KnockedOut)
+     if type(dying)~='boolean'or type(knocked)~='boolean'then return nil end
+     if dying or knocked then continue end
+     local hp=Components.CurrentHealth and ecsWorld:get(ent,Components.CurrentHealth)
+     if hp~=nil and(type(hp)~='number'or hp~=hp)then return nil end
+     if type(hp)=='number'and hp<=0 then continue end
+     if not isFiniteVector3(position)then return nil end
+     local immune=false
+     if skipImmune then
+      for _,key in ipairs({'DamageImmune','Invulnerable','GodMode','Unhurtable','Sealed','Undying','TimeStopped'})do
+       if Components[key]then local value=ecsWorld:has(ent,Components[key]);if type(value)~='boolean'then return nil end;immune=immune or value end
+      end
+     end
+     if not immune then return true end
+    end
+   end
+   return false
+  end)
+  if not ok then return nil end
+  return result
+ end
+ Hub.observeFarmExploreTarget=function(target,generation)
+  local c=context(generation)
+  if not c or not Components.CurrentHealth or not Components.OtherWorld or not Components.Dying or not Components.KnockedOut then return false end
+  local known,live=pcall(function()
+   local hp=ecsWorld:get(target,Components.CurrentHealth)
+   return type(hp)=='number'and hp==hp and hp>0 and hp<math.huge
+    and ecsWorld:has(target,Components.OtherWorld)==false and ecsWorld:has(target,Components.Dying)==false
+    and ecsWorld:has(target,Components.KnockedOut)==false
+  end)
+  if not known or not live or not isEcsEnemyAliveInCurrentWorld(target)then return false end
+  local position,name=getEcsEnemyPosition(target),getEcsEnemyName(target)
+  if not isFiniteVector3(position)or type(name)~='string'or name==''or #name>128 or not same(c)then return false end
+  local w=state(c.world);w.idleSince,w.idleScope,w.lastCheckedAt=nil,nil,nil
+  for _,area in ipairs(w.areas)do
+   if(area.position-position).Magnitude<120 then
+    if not table.find(area.names,name)and #area.names<16 then area.names[#area.names+1]=name end;return true
+   end
+  end
+  if #w.areas>=32 then return false end
+  w.areas[#w.areas+1]={position=position,names={name},source='observed live current-world enemy'};return true
+ end
+ Hub.tickFarmExplore=function(generation,filter,skipImmune)
+  local c=context(generation)
+  if not c or filter==false or signature(filter)~=c.filter then
+   for _,w in pairs(S.worlds)do w.idleSince,w.idleScope,w.lastCheckedAt=nil,nil,nil end
+   return false
+  end
+  if S.job then
+   if S.job.thread and coroutine.status(S.job.thread)=='dead'then S.job=nil
+   else return status(true,'Waiting for the previous exploration movement to finish.')end
+  end
+  local w=state(c.world);local available=availability(filter,skipImmune)
+  if not same(c)then w.idleSince,w.idleScope,w.lastCheckedAt=nil,nil,nil;return false end
+  if available==nil then w.idleSince,w.idleScope,w.lastCheckedAt=nil,nil,nil;return status(false,'Enemy availability is unconfirmed; exploration paused.')end
+  if available then w.idleSince,w.idleScope,w.lastCheckedAt=nil,nil,nil;return false end
+  local now=os.clock()
+  if not sameScope(w.idleScope,c)or not w.lastCheckedAt or now-w.lastCheckedAt>2 then w.idleSince=nil end
+  w.idleScope,w.lastCheckedAt=c,now;w.idleSince=w.idleSince or now
+  if now-w.idleSince<1.5 or now<S.nextMoveAt then return status(true,'No matching enemies available; checking known enemy areas...')end
+  local best,bestAt,bestDistance
+  for _,area in ipairs(w.areas)do
+   local matches=false;for _,name in ipairs(area.names)do if matchesEnemyTarget(name,filter)then matches=true;break end end
+   local distance=(area.position-c.root.Position).Magnitude;local at=area.lastAttemptAt or-math.huge
+   if matches and distance>=200 and distance<=2500 and now-at>=30
+    and(not best or at<bestAt or(at==bestAt and distance<bestDistance))then best,bestAt,bestDistance=area,at,distance end
+  end
+  if not best then return status(false,'No known distant area matches the current enemy selection.')end
+  local job={thread=coroutine.running(),context=c,area=best,deadline=now+8};S.job=job;best.lastAttemptAt=now;S.nextMoveAt=now+2
+  local function owns()
+   return S.job==job and os.clock()<job.deadline and same(c)and availability(filter,skipImmune)==false and same(c)and os.clock()<job.deadline
+  end
+  local ok,moved=pcall(function()
+   status(true,'Exploring a known enemy area; waiting for local activation...')
+   if not owns()then return false end
+   if workspace.StreamingEnabled then
+    if type(Hub.awaitMovementStream)~='function'or not Hub.awaitMovementStream(best.position,2,owns,'farm exploration')or not owns()then return false end
+   end
+   local maps=workspace:FindFirstChild('Maps');if not maps or not owns()then return false end
+   local included={maps};if workspace.Terrain then included[#included+1]=workspace.Terrain end
+   local params=RaycastParams.new();params.FilterType=Enum.RaycastFilterType.Include;params.FilterDescendantsInstances=included
+   local hit=workspace:Raycast(best.position+Vector3.new(0,30,0),Vector3.new(0,-90,0),params)
+   if not hit or not isFiniteVector3(hit.Position)or not isFiniteVector3(hit.Normal)or hit.Normal.Y<.5 or not owns()then return false end
+   local inside=hit.Instance and(hit.Instance==workspace.Terrain or hit.Instance:IsDescendantOf(maps))
+   if not inside or math.abs(hit.Position.Y-best.position.Y)>60 or not owns()then return false end
+   local destination=hit.Position+Vector3.new(0,3,0)
+   return teleportCharacterTo(destination,nil,owns,true)==true and same(c)
+  end)
+  if S.job==job then S.job=nil end
+  w.idleSince,w.idleScope,w.lastCheckedAt=nil,nil,nil
+  if not same(c)then return false end
+  if not ok or not moved then return status(false,'Exploration movement unconfirmed; keeping the existing attack guards.')end
+  S.nextMoveAt=math.max(S.nextMoveAt,os.clock()+1)
+  return status(true,'Visited a known enemy area; waiting for matching enemies to become available.')
+ end
+end
+-- END FARM IDLE EXPLORATION
+
 startCombatLoop = function(mode)
     if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition() end
     if Hub.prepareRaidDowntimeHandoff then Hub.prepareRaidDowntimeHandoff() end
@@ -21064,6 +21244,9 @@ startCombatLoop = function(mode)
                 end
             end
 
+            if mode == "farm" and currentTarget and Hub.observeFarmExploreTarget then
+                Hub.observeFarmExploreTarget(currentTarget, myGen)
+            end
             if currentTarget then
                 lastActiveCombatOrProgressAt = now
                 raidRuntimeState.watchdogReplayTried = false
@@ -21163,6 +21346,16 @@ startCombatLoop = function(mode)
             else
                 if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition() end
                 lastEngagedPackId = nil
+                if mode == "farm" and Hub.tickFarmExplore then
+                    local exploring, exploreMessage = Hub.tickFarmExplore(myGen, targetFilter, skipImmune)
+                    if not Hub.isCombatRunCurrent(mode, myGen) or not modeToggle.Value then break end
+                    if exploring or exploreMessage then
+                        CombatState.selectedEntity, CombatState.selectedPackSource = nil, nil
+                        if exploreMessage then setParagraphText(statusParagraph, exploreMessage) end
+                        task.wait(Config.LoopDelay)
+                        continue
+                    end
+                end
                 local noTargetMsg
                 if not hasEcsReady() then
                     noTargetMsg = L("Detecção ECS indisponível — use 'Diagnóstico do Farm'.", "ECS detection unavailable — use 'Farm Diagnostics'.")
