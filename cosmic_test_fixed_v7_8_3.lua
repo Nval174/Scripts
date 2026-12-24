@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Visuals Performance v1. Background FPS, coalesced graphics scans, launch visibility, remappable toggle, Black Screen/Resume and Explore status fix. Run the full bundle.
+-- Cosmic Hub v7.8.16 Auto Dungeon and Boss Watch v1. Full native Dungeon flow with same-server victory Retry and preserved prior features. Run the complete bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_visuals_perf_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_dungeon_boss_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -2654,7 +2654,7 @@ local function isInRaidInstance()
     if type(gm) == "string" then
         local mode = string.lower(gm)
         if mode == "raid" then return true end
-        if mode == "defense" or mode == "overworld" or mode == "lobby" or mode == "stage" or mode == "boss" then return false end
+        if mode == "dungeon" or mode == "defense" or mode == "overworld" or mode == "lobby" or mode == "stage" or mode == "boss" then return false end
     end
     local mid = getCurrentMapId()
     if type(mid) == "string" and string.find(string.lower(mid), "raid", 1, true) ~= nil then
@@ -2681,7 +2681,7 @@ local function isInStageInstance()
     if type(gm) == "string" then
         local mode = string.lower(gm)
         if mode == "stage" or mode == "boss" then return true end
-        if mode == "defense" or mode == "overworld" or mode == "lobby" or mode == "raid" then return false end
+        if mode == "dungeon" or mode == "defense" or mode == "overworld" or mode == "lobby" or mode == "raid" then return false end
     end
     local mid = getCurrentMapId()
     if type(mid) == "string" then
@@ -2711,6 +2711,7 @@ local function isInStageInstance()
 end
 
 local function isInLobbyCity()
+    if getCurrentGamemodeId() == "dungeon" then return false end
     if isInRaidInstance() or isInStageInstance() then
         return false
     end
@@ -2780,7 +2781,7 @@ Hub.streamingDiagnostics = function()
         request.cancelFailed and "cancel failed" or "waiting", math.max(0, os.clock() - request.startedAt), last)
 end
 
-local function teleportCharacterTo(targetCFOrPos, lookAtPos, stillValid, farmMovement)
+local function teleportCharacterTo(targetCFOrPos, lookAtPos, stillValid, farmMovement, beforePivot)
     if not Runtime.alive or (stillValid and not stillValid()) then return false end
     local char = getCharacter()
     local root = getCharacterRoot()
@@ -2820,6 +2821,10 @@ local function teleportCharacterTo(targetCFOrPos, lookAtPos, stillValid, farmMov
     root.AssemblyAngularVelocity = Vector3.zero
     local pivot = char.PivotTo
     if not ownsMovement() then return false end
+    if beforePivot then
+        local ok, approved = pcall(beforePivot)
+        if not ok or approved ~= true or not Runtime.alive or getCharacter() ~= char or getCharacterRoot() ~= root then return false end
+    end
     pcall(pivot, char, destCF)
     if not ownsMovement() then return false end
     root.CFrame = destCF
@@ -2828,6 +2833,8 @@ local function teleportCharacterTo(targetCFOrPos, lookAtPos, stillValid, farmMov
 end
 
 local function travelToOverworldWorld(worldId, timeoutSec)
+    local nativeMode = getCurrentGamemodeId()
+    if nativeMode ~= "overworld" and nativeMode ~= "lobby" then return false, "World travel requires confirmed overworld context." end
     if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition() end
     if Hub.raidDowntimeJob and (Hub.raidDowntimeJob.kind == "bossFarm" or Hub.raidDowntimeJob.kind == "manualFarmSpot") then
         return false, L("Aguardando a viagem do chefe terminar.", "Waiting for the boss trip to finish.")
@@ -5235,7 +5242,7 @@ end
 Hub.captureRewardAutoOwner = function()
     if Hub.isInitializingPreferences or Hub.applyingPreferences or Hub.restoringAutomaticSettings then return nil end
     local controls = {}
-    for _, key in ipairs({ "AutoTowerToggle", "AutoRaidToggle", "AutoReplayRaidToggle",
+    for _, key in ipairs({ "AutoDungeonToggle", "AutoTowerToggle", "AutoRaidToggle", "AutoReplayRaidToggle",
         "AutoReturnLobbyRaidToggle", "AutoReplayBossToggle", "AutoReturnLobbyBossToggle", "RemoveAllCutscenesToggle" }) do
         local control = UI[key]
         if control and control.Value == true then controls[#controls + 1] = control end
@@ -7452,11 +7459,11 @@ Hub.bindNetworkListeners = function()
             elseif (UI.AutoBossToggle and UI.AutoBossToggle.Value) or (UI.AutoEnterBossGateToggle and UI.AutoEnterBossGateToggle.Value) then
                 local lobbyGeneration = CombatState.generation
                 task.defer(function()
-                    if Runtime.alive and (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense") and CombatState.generation == lobbyGeneration
+                    if Runtime.alive and (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon") and CombatState.generation == lobbyGeneration
                         and raidRuntimeState.inLobby and raidRuntimeState.lobbyState == "selecting"
                         and ((UI.AutoBossToggle and UI.AutoBossToggle.Value) or (UI.AutoEnterBossGateToggle and UI.AutoEnterBossGateToggle.Value)) then
                         sendLobbySetReady(function()
-                            return (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense") and CombatState.generation == lobbyGeneration
+                            return (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon") and CombatState.generation == lobbyGeneration
                         end)
                     end
                 end)
@@ -8098,7 +8105,7 @@ local function matchesEnemyTarget(displayName, targetFilter)
     return displayName == targetFilter
 end
 
-local function findNextEnemy(targetNameOrNil, priorityMode, skipImmune, skipShielded, preferredPackId, exactMappedName)
+local function findNextEnemy(targetNameOrNil, priorityMode, skipImmune, skipShielded, preferredPackId, exactMappedName, predicate)
     if not hasEcsReady() or targetNameOrNil == false then
         return nil
     end
@@ -8115,7 +8122,7 @@ local function findNextEnemy(targetNameOrNil, priorityMode, skipImmune, skipShie
     for ent, team, displayName, pos in iter do
         local nameMatches = matchesEnemyTarget(displayName, targetNameOrNil)
             and (exactMappedName == nil or displayName == exactMappedName)
-        if teamIsEnemy(team) and nameMatches and isFiniteVector3(pos) and isEcsEnemyAliveInCurrentWorld(ent) then
+        if teamIsEnemy(team) and nameMatches and isFiniteVector3(pos) and isEcsEnemyAliveInCurrentWorld(ent) and (predicate == nil or predicate(ent) == true) then
             local isTargetable = (Components.Targetable == nil) or ecsHas(ent, Components.Targetable)
             if skipImmune and isEcsEnemyImmune(ent) then continue end
             local shielded = skipShielded and Hub.isEcsEnemyShieldedOrCountering(ent) or false
@@ -9624,6 +9631,7 @@ local function tryCastChampionAbilities(forceBurst, stillCurrent)
             and currentMap == map and currentStage == stage and currentRaid == raid
             and (Hub.worldCacheEpoch or 0) == worldEpoch
             and (not Hub.safeFarmAllowsAction or Hub.safeFarmAllowsAction("ability", CombatState.activeMode, CombatState.generation))
+            and (getCurrentGamemodeId() ~= "dungeon" or CombatState.activeMode == "dungeon")
             and ((forceBurst and UI.OpBypassAbilityLockoutToggle and UI.OpBypassAbilityLockoutToggle.Value)
                 or (not forceBurst and UI.AutoAbilitiesToggle and UI.AutoAbilitiesToggle.Value))
     end
@@ -11068,7 +11076,7 @@ Hub.autoSettingsRevision, Hub.autoSettingsDirty = 0, false
 Hub.settingsExcluded = { CosmicProfileName = true, CosmicProfileSelect = true, SingleCodeInput = true, RaidBoonToMove = true, DefenseBoonToMove = true }
 Hub.settingsUnavailable = { AutoExecOnTeleport = true, AutoRetreatRegen = true }
 Hub.settingsActivationOrder = { "RefreshTraitChampionsToggle", "AutoCollectAllQuests", "AutoAcceptAllQuests",
-    "AutoClaimRewards", "AutoBuyMerchants", "AutoSummonContinuousToggle", "AutoTraitRoll", "Auto Click", "AutoBoss", "AutoRaidMain", "AutoTower", "AutoDefense" }
+    "AutoClaimRewards", "AutoBuyMerchants", "AutoSummonContinuousToggle", "AutoTraitRoll", "Auto Click", "AutoBoss", "AutoRaidMain", "AutoTower", "AutoDefense", "AutoDungeon" }
 Hub.settingsActivationIds = {}
 for _, id in ipairs(Hub.settingsActivationOrder) do Hub.settingsActivationIds[id] = true end
 
@@ -11195,6 +11203,10 @@ Hub.applyRegisteredSetting = function(id, entry)
 end
 
 Hub.settingsActivationReady = function(id)
+    if id == "AutoDungeon" then
+        return not Hub.pendingSettingsControls.DungeonRank and not Hub.pendingSettingsControls.DungeonPortalAccess
+            and not Hub.pendingSettingsControls.DungeonRepeat and Hub.tickDungeonFlow ~= nil
+    end
     if id == "AutoDefense" then
         for _, key in ipairs({"DefenseTargetPriority","DefenseGemFirst","DefenseAutoNext","DefenseEarlyNext","DefenseAutoRetry","DefenseAutoPlace",
             "DefenseReserveA","DefenseReserveB","DefenseReserveLane","DefenseAutoBoons","DefenseBoonPriority","DefenseBoonCardSelect","DefenseAutoForfeit","DefenseForfeitWave","DefenseAutoDefeat","DefenseDefeatWave"}) do
@@ -11264,7 +11276,11 @@ Hub.restoreAutomaticSettings = function(saved)
             end
         end
         -- A corrupt combination cannot activate multiple central combat modes.
-        if saved.controls.AutoDefense and saved.controls.AutoDefense.value == true then
+        if saved.controls.AutoDungeon and saved.controls.AutoDungeon.value == true then
+            Hub.pendingSettingsActivations["Auto Click"], Hub.pendingSettingsActivations.AutoBoss,
+                Hub.pendingSettingsActivations.AutoRaidMain, Hub.pendingSettingsActivations.AutoTower,
+                Hub.pendingSettingsActivations.AutoDefense = nil, nil, nil, nil, nil
+        elseif saved.controls.AutoDefense and saved.controls.AutoDefense.value == true then
             Hub.pendingSettingsActivations["Auto Click"], Hub.pendingSettingsActivations.AutoBoss,
                 Hub.pendingSettingsActivations.AutoRaidMain, Hub.pendingSettingsActivations.AutoTower = nil, nil, nil, nil
         elseif saved.controls.AutoTower and saved.controls.AutoTower.value == true then
@@ -11796,6 +11812,7 @@ local Tabs = {
     Raid     = addHubTab(T("Raids", "Raids"), "shield"),
     Tower    = addHubTab(T("Torre", "Tower"), "layers"),
     Defense  = addHubTab(T("Defesa", "Defense"), "shield"),
+    Dungeon  = addHubTab(T("Dungeon", "Dungeon"), "door-open"),
     Merchant = addHubTab(T("Mercador", "Merchant"), "shopping-cart"),
     Summons  = addHubTab(T("Invocações", "Summons"), "star"),
     Quests   = addHubTab(T("Missões", "Quests"), "scroll-text"),
@@ -12413,6 +12430,30 @@ Hub.buildTowerTab = function()
 end
 Hub.buildTowerTab()
 -- END v7.5 TOWER TAB
+
+-- BEGIN AUTO DUNGEON UI
+do
+ UI.dungeonStatusParagraph=addHubControl(Tabs.Dungeon,'AddParagraph',{
+  Title=T('Status da Dungeon','Dungeon Status'),Content='Auto Dungeon paused.',
+ })
+ UI.DungeonRankDropdown=addHubControl(Tabs.Dungeon,'AddDropdown','DungeonRank',{
+  Title=T('Rank da Dungeon','Dungeon Rank'),Values={'E','D','C','B','A','S'},Multi=false,Default=1,
+  Description=T('Mudanças valem para a próxima entrada.','Changes apply to the next entry.'),
+ })
+ UI.DungeonAccessDropdown=addHubControl(Tabs.Dungeon,'AddDropdown','DungeonPortalAccess',{
+  Title=T('Acesso ao Portal','Portal Access'),Values={'Public','Friends Only'},Multi=false,Default=1,
+ })
+ localizeChoices(UI.DungeonAccessDropdown,{EN={'Public','Friends Only'},PT={'Público','Apenas Amigos'}})
+ UI.DungeonRepeatToggle=addHubControl(Tabs.Dungeon,'AddToggle','DungeonRepeat',{
+  Title=T('Repetir Dungeon','Repeat Dungeon'),Default=false,
+  Description=T('Retry nativo após vitória completa. Mudar rank/acesso volta e abre outro portal.','Native Retry after a full-clear victory. Changed rank/access returns and opens another portal.'),
+ })
+ UI.AutoDungeonToggle=addHubControl(Tabs.Dungeon,'AddToggle','AutoDungeon',{
+  Title=T('Auto Dungeon','Auto Dungeon'),Default=false,
+  Description=T('Abre seu portal e limpa todas as salas e baús antes do chefe. Desligar e ligar inicia um novo ciclo e pode usar outra chave.','Opens your portal and clears every room and chest before the boss. OFF then ON starts a new cycle and can use another key.'),
+ })
+end
+-- END AUTO DUNGEON UI
 
 -- BEGIN v7.8.16 DEFENSE UI
 Hub.Defense = {}
@@ -13306,10 +13347,10 @@ local function forceUnlockClientPasses()
     end
 
     local aa = getNetworkRemote(Config.Remotes.SetAutoAttack)
-    if (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense") and aa and aa:IsA("RemoteEvent") then
+    if (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon") and aa and aa:IsA("RemoteEvent") then
         pcall(function()
             local fire = aa.FireServer
-            if (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense") and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense") then fire(aa, true) end
+            if (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon") and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon") then fire(aa, true) end
         end)
     end
     return #passKeys, fired
@@ -14171,6 +14212,7 @@ local function findRaidPortalPrompt(nearPos)
 end
 
 local function travelToLobbyAndEnterRaid(raidEntry)
+    if getCurrentGamemodeId() == "dungeon" or getCurrentGamemodeId() == "" then return false, "Dungeon or transition active; Raid entry paused." end
     if type(raidEntry) ~= "table" then return false, L("Nenhuma Raid selecionada", "No Raid selected") end
     local activity = raidEntry.ActivityId
     local holiday = raidEntry.BaseId == "christmas" or raidEntry.RaidId == "christmas"
@@ -18032,7 +18074,7 @@ return M
     local jobs={
         {'farm','Auto Click','AutoFarmToggle'},{'boss','AutoBoss','AutoBossToggle'},
         {'raid','AutoRaidMain','AutoRaidToggle'},{'tower','AutoTower','AutoTowerToggle'},
-        {'defense','AutoDefense','AutoDefenseToggle'},{'summon','AutoSummonContinuousToggle','AutoSummonToggle'},
+        {'defense','AutoDefense','AutoDefenseToggle'},{'dungeon','AutoDungeon','AutoDungeonToggle'},{'summon','AutoSummonContinuousToggle','AutoSummonToggle'},
         {'trait','AutoTraitRoll'},{'merchant','AutoBuyMerchants','AutoBuyMerchantsToggle'},
         {'raid','AutoEnterRaidPortal','AutoEnterRaidToggle'},{'boss','AutoEnterBossGate','AutoEnterBossGateToggle'},
         {'boss_watch','FarmBossWatch','FarmBossWatchToggle'},
@@ -18168,6 +18210,11 @@ return M
         if recovery and recovery.awaitingInput and recovery:awaitingInput()then return 'input_required' end
         local heldJobs={}
         local d=Hub.Defense
+        local dungeon=Hub.Dungeon
+        if active.dungeon and dungeon and dungeon.generation==CombatState.generation
+            and UI.AutoDungeonToggle and UI.AutoDungeonToggle.Value==true and dungeon.intentionalWait==true then
+            heldJobs.dungeon='dungeon_intentional_wait'
+        end
         if active.defense and gm=='defense' and d then
             local intentional=d.intentionalLoss and d.intentionalLoss()==true
             local matching=d.state==gs and d.world==(Hub.worldCacheEpoch or 0) and d.snapshot and d.runId~=nil
@@ -18853,6 +18900,7 @@ Hub.retireCombatWorker = function(worker)
         for _, owner in pairs(Hub.actionOwnerThreads) do
             if owner == worker then return end
         end
+        if Hub.Dungeon and Hub.Dungeon.ownsSuspendedWorker and Hub.Dungeon.ownsSuspendedWorker(worker) then return end
         -- Let the obsolete join owner release its own transaction on the next tick.
         if Hub.raidJoinTransaction and Hub.raidJoinTransaction.thread == worker then return end
         if worker == coroutine.running() then return end
@@ -19103,6 +19151,7 @@ stopCombatMode = function(modeToStop)
     if modeToStop and CombatState.activeMode ~= modeToStop then
         return
     end
+    if CombatState.activeMode == "dungeon" and Hub.Dungeon then Hub.Dungeon.cancel() end
     if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition() end
     if Hub.prepareRaidDowntimeHandoff then Hub.prepareRaidDowntimeHandoff() end
     if Hub.invalidateRaidTeamWork then Hub.invalidateRaidTeamWork("mode_stopped") end
@@ -19563,6 +19612,81 @@ Hub.tickFarmBossRaidCombat = function(flow,target)
     if owner()and UI.AutoAbilitiesToggle and UI.AutoAbilitiesToggle.Value then pcall(tryCastChampionAbilities,false,owner)end
     if owner()and UI.AutoClaimDropsToggle and UI.AutoClaimDropsToggle.Value then pcall(claimWorldDropsIfAny)end
 end
+Hub.queueFarmBossApproach = function(flow, observation)
+    if Hub.raidDowntimeJob or type(observation) ~= "table" or observation.state ~= "live"
+        or observation.otherWorld ~= true or not isFiniteVector3(observation.position) then return false end
+    local definition, target = flow.definition, observation.entity
+    local world, epoch, character, root = getCurrentOverworldWorldId(), Hub.worldCacheEpoch or 0, getCharacter(), getCharacterRoot()
+    if world ~= definition.worldId or not character or not root or (flow.approachAttempts or 0) >= 2
+        or os.clock() < (flow.nextApproachAt or 0) then return false end
+    local origin = observation.position
+    local destination = origin + Config.AttackOffset
+    if not isFiniteVector3(destination) then return false end
+    flow.approachDeadline = flow.approachDeadline or (os.clock() + 8)
+    local function eligible()
+        if not Hub.farmBossRunCurrent(flow, true) or getCurrentGamemodeId() ~= "overworld"
+            or flow.phase ~= "approaching" or getCurrentOverworldWorldId() ~= world
+            or (Hub.worldCacheEpoch or 0) ~= epoch or getCharacter() ~= character or getCharacterRoot() ~= root
+            or os.clock() >= flow.approachDeadline or not Hub.farmBossEntityMatches(target, definition, false) then return false end
+        local hp = Components.CurrentHealth and ecsGet(target, Components.CurrentHealth)
+        local position = getEcsEnemyPosition(target)
+        local available = type(hp) == "number" and hp == hp and hp > 0 and hp < math.huge
+            and not ecsHas(target, Components.Dying) and not ecsHas(target, Components.KnockedOut)
+            and isFiniteVector3(position) and (position - origin).Magnitude <= 64
+            and (not Hub.safeFarmAllowsAction or Hub.safeFarmAllowsAction("move", flow.mode, flow.generation, destination))
+        -- Allowance/safety reads above can yield or retire this owner.
+        return available and Hub.bossFarmExcursion == flow and Hub.isCombatRunCurrent(flow.mode, flow.generation)
+            and flow.phase == "approaching" and (Hub.farmHuntIntent or 0) == flow.intent
+            and UI.FarmBossWatchToggle and UI.FarmBossWatchToggle.Value == true and not raidRuntimeState.transitioning
+            and getCurrentOverworldWorldId() == world and (Hub.worldCacheEpoch or 0) == epoch
+            and getCharacter() == character and getCharacterRoot() == root and os.clock() < flow.approachDeadline
+    end
+    flow.phase = "approaching"
+    if not eligible() or Hub.raidDowntimeJob then return false end
+    local job = { kind = "bossFarm", action = "approach", mode = flow.mode, generation = flow.generation, flow = flow, world = world }
+    Hub.raidDowntimeJob = job
+    flow.approachAttempts = (flow.approachAttempts or 0) + 1
+    flow.nextApproachAt = os.clock() + 2
+    local function current() return Hub.raidDowntimeJob == job and eligible() and Hub.raidDowntimeJob == job end
+    job.thread = task.spawn(function()
+        local ok, moved = pcall(function()
+            if not current() then return false end
+            local function beforePivot()
+                local home, homeKind = flow.home, flow.homeKind
+                local spot = homeKind == "savedSpot" and Hub.getRaidFarmSpot() or nil
+                local stationary = homeKind == "savedSpot" and Hub.raidDowntimeFarmingEnabled()
+                if not current() or flow.home ~= home or flow.homeKind ~= homeKind then return false end
+                if not flow.departed then
+                    local position = root.Position
+                    if world ~= home.worldId or not isFiniteVector3(position) then return false end
+                    local stillAtSaved = stationary and spot and spot.worldId == home.worldId
+                        and spot.x == home.x and spot.y == home.y and spot.z == home.z
+                        and (position - Vector3.new(home.x, home.y, home.z)).Magnitude <= 6
+                    if not stillAtSaved then
+                        local held = Hub.farmFightPosition
+                        if held and held.mode == flow.mode and held.generation == flow.generation and held.root == root
+                            and held.character == character and held.worldId == world and held.epoch == epoch
+                            and held.positionApplied and (held.selected == "Under" or held.selected == "Inside")
+                            and isFiniteVector3(held.safePosition) then position = held.safePosition end
+                        flow.homeKind = "departure"
+                        flow.home = { worldId = world, x = position.X, y = position.Y, z = position.Z }
+                    end
+                    -- No owner/provider callback after this departure snapshot.
+                    flow.departureCaptured, flow.departed = true, true
+                end
+                return true
+            end
+            return teleportCharacterTo(destination, origin, current, true, beforePivot) and current()
+        end)
+        if Hub.bossFarmExcursion == flow then
+            flow.approachResult = ok and moved == true and "moved; awaiting native eligibility" or "unconfirmed"
+            flow.approachError = not ok and tostring(moved) or nil
+        end
+        if Hub.raidDowntimeJob == job then Hub.raidDowntimeJob = nil end
+    end)
+    return true
+end
+
 Hub.tickFarmBossDetour = function(mode,generation,raidFlow,allowance)
     if not Hub.isCombatRunCurrent(mode,generation)then return false end
     local flow=Hub.bossFarmExcursion
@@ -19633,6 +19757,17 @@ Hub.tickFarmBossDetour = function(mode,generation,raidFlow,allowance)
     if not flow.arrivedAt then flow.arrivedAt=os.clock()end
     local observation=Hub.observeFarmBoss(flow.definition)
     if not stillOwns()then return false end
+    if not flow.sawTarget and observation.state=="live"and observation.otherWorld==true and isFiniteVector3(observation.position)then
+        flow.approachDeadline=flow.approachDeadline or(os.clock()+8)
+        if os.clock()<flow.approachDeadline then
+            Hub.setFarmBossStatus(L("Aproximando do chefe monitorado: ","Approaching watched boss: ")..flow.definition.name)
+            Hub.queueFarmBossApproach(flow,observation)
+            return true
+        end
+        flow.phase="returning";flow.needsStop=true
+        Hub.setFarmBossStatus(L("Dados do chefe ainda indisponíveis; retornando.","Boss data is still unavailable after approaching; returning."))
+        return true
+    end
     if observation.state=="live"and not observation.otherWorld then
         if not Hub.captureFarmBossDeparture(flow)or not stillOwns()then return true end
         flow.departed=true
@@ -20849,6 +20984,1090 @@ return P
 end
 -- END v7.8.16 DEFENSE RUNTIME
 
+-- BEGIN AUTO DUNGEON RUNTIME
+do
+ local Journal=(function()
+-- Durable entry intent reducer. No engine calls or fallback values for unknown data.
+local J={}
+local ranks={E=true,D=true,C=true,B=true,A=true,S=true}
+local phases={new=1,selecting=2,selected=3,starting=4,admitted=5,terminal=6,retrying=7,returning=7,returned=8}
+local fields={version=true,gameId=true,userId=true,id=true,rank=true,access=true,phase=true,
+ selectionSent=true,startSent=true,retrySent=true,returnSent=true,fullClear=true,
+ lobbyId=true,portalId=true,runId=true,activityId=true,startedAt=true,outcome=true}
+local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
+local function text(v)return type(v)=='string'and #v>0 and #v<=256 and not v:find('%c')end
+local function copy(r)local out={};for k,v in pairs(r)do out[k]=v end;return out end
+local function activityRank(id)
+ return type(id)=='string'and(id:match('^dungeon_castle/([EDCBAS])$')or id:match('^dungeon_castle/([EDCBAS])/[%w_]+$'))or nil
+end
+function J.validate(r,userId)
+ if type(r)~='table'or not finite(userId)or userId<=0 or userId%1~=0 then return nil end
+ for k in pairs(r)do if not fields[k]then return nil end end
+ if r.version~=1 or r.gameId~=10778033190 or r.userId~=userId or not text(r.id)
+  or not ranks[r.rank]or(r.access~='public'and r.access~='friends')or not phases[r.phase]then return nil end
+ for _,k in ipairs({'selectionSent','startSent','retrySent','returnSent','fullClear'})do if type(r[k])~='boolean'then return nil end end
+ for _,k in ipairs({'lobbyId','portalId','runId','activityId'})do if r[k]~=nil and not text(r[k])then return nil end end
+ local phase=phases[r.phase]
+ if r.selectionSent and phase<2 or r.startSent and phase<4 then return nil end
+ if r.phase=='selecting'and not r.selectionSent or r.phase=='starting'and not r.startSent then return nil end
+ if phase>=5 then
+  if not text(r.runId)or not text(r.activityId)or not finite(r.startedAt)or r.startedAt<=0
+   or activityRank(r.activityId)~=r.rank then return nil end
+ elseif r.runId~=nil or r.activityId~=nil or r.startedAt~=nil or r.fullClear then return nil end
+ if phase>=6 then
+  if r.outcome~='victory'and r.outcome~='defeat'then return nil end
+ elseif r.outcome~=nil then return nil end
+ if r.retrySent and r.returnSent then return nil end
+ if r.retrySent or r.returnSent then
+  if r.outcome~='victory'or not r.fullClear or phase<7 then return nil end
+ end
+ if r.phase=='retrying'and(not r.retrySent or r.returnSent)then return nil end
+ if(r.phase=='returning'or r.phase=='returned')and(not r.returnSent or r.retrySent)then return nil end
+ if phase<7 and(r.retrySent or r.returnSent)then return nil end
+ return copy(r)
+end
+function J.new(id,rank,access,userId)
+ return J.validate({version=1,gameId=10778033190,userId=userId,id=id,rank=rank,access=access,phase='new',
+  selectionSent=false,startSent=false,retrySent=false,returnSent=false,fullClear=false},userId)
+end
+function J.change(record,updates)
+ if type(record)~='table'or type(updates)~='table'then return nil end
+ local r=J.validate(record,record.userId);if not r then return nil end
+ for k,v in pairs(updates)do
+  if not fields[k]then return nil end
+  if(k=='id'or k=='version'or k=='gameId'or k=='userId'or k=='rank'or k=='access')and v~=r[k]then return nil end
+  if(k=='runId'or k=='activityId'or k=='startedAt')and r[k]~=nil and v~=r[k]then return nil end
+  if(k=='selectionSent'or k=='startSent'or k=='retrySent'or k=='returnSent'or k=='fullClear')and r[k]==true and v~=true then return nil end
+  r[k]=v
+ end
+ if not phases[r.phase]or phases[r.phase]<phases[record.phase]then return nil end
+ return J.validate(r,r.userId)
+end
+function J.rollbackUnsent(record,before,kind)
+ local changes={select={phase='selecting',selectionSent=true},start={phase='starting',startSent=true},
+  retry={phase='retrying',retrySent=true},lobby={phase='returning',returnSent=true}}
+ if not changes[kind]or type(before)~='table'or type(record)~='table'then return nil end
+ local expected=J.change(before,changes[kind]);local prior=J.validate(before,before.userId)
+ if not expected or not prior then return nil end
+ for k,v in pairs(expected)do if record[k]~=v then return nil end end
+ for k,v in pairs(record)do if expected[k]~=v then return nil end end
+ return prior
+end
+return J
+
+ end)()
+ local Policy=(function()
+-- Snapshot policy only. Discovered native graph and receipts are authoritative.
+local P={}
+local ranks={E=1,D=2,C=3,B=4,A=5,S=6}
+local kinds={entry=true,unknown=true,fight=true,elite=true,ambush=true,treasure=true,red_gate=true,boss=true}
+local fights={fight=true,elite=true,ambush=true,red_gate=true}
+local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
+local function integer(n,lo,hi)return finite(n)and n%1==0 and n>=lo and n<=hi end
+local function array(t,limit)
+ if type(t)~='table'or #t>limit then return false end
+ local count=0;for k in pairs(t)do if not integer(k,1,#t)then return false end;count+=1 end
+ return count==#t
+end
+function P.activity(id)
+ if type(id)~='string'or #id>256 then return nil end
+ local rank=id:match('^dungeon_castle/([EDCBAS])$')or id:match('^dungeon_castle/([EDCBAS])/[%w_]+$')
+ return rank and ranks[rank]and rank or nil
+end
+function P.floor(raw)
+ if type(raw)~='table'or not integer(raw.totalRooms,2,256)or not integer(raw.chests,0,raw.totalRooms)
+  or not integer(raw.opened,0,raw.chests)or type(raw.hasKey)~='boolean'or type(raw.bossActive)~='boolean'
+  or not array(raw.rooms,raw.totalRooms)or #raw.rooms<1 or type(raw.ground)~='table'then return nil end
+ local g=raw.ground
+ if not finite(g.x)or not finite(g.z)or math.abs(g.x)>1e7 or math.abs(g.z)>1e7
+  or not finite(g.spacing)or g.spacing<16 or g.spacing>4096 then return nil end
+ local f={rooms={},byId={},ground={x=g.x,z=g.z,spacing=g.spacing},totalRooms=raw.totalRooms,
+  opened=raw.opened,chests=raw.chests,hasKey=raw.hasKey,bossActive=raw.bossActive,gate=raw.gate}
+ local boss,entry,openReceipts,chestRooms=nil,nil,0,0
+ for _,r in ipairs(raw.rooms)do
+  if type(r)~='table'or not integer(r.id,1,raw.totalRooms)or f.byId[r.id]or not kinds[r.kind]
+   or not integer(r.x,-128,128)or not integer(r.z,-128,128)or type(r.cleared)~='boolean'
+   or not array(r.neighbors,16)then return nil end
+  if r.chest~=nil and r.chest~='open'and r.chest~='closed'then return nil end
+  if r.chest=='open'and not r.cleared or r.kind=='unknown'and r.cleared then return nil end
+  if r.chest~=nil and r.kind~='treasure'and r.kind~='red_gate'then return nil end
+  if r.chest=='open'then openReceipts+=1 end
+  if r.kind=='treasure'or r.kind=='red_gate'then chestRooms+=1 end
+  local room={id=r.id,x=r.x,z=r.z,kind=r.kind,cleared=r.cleared,chest=r.chest,neighbors={}}
+  local seen={};for _,id in ipairs(r.neighbors)do
+   if not integer(id,1,raw.totalRooms)or id==r.id or seen[id]then return nil end
+   seen[id]=true;room.neighbors[#room.neighbors+1]=id
+  end
+  table.sort(room.neighbors)
+  if r.kind=='boss'then if boss then return nil end;boss=r.id end
+  if r.kind=='entry'then if entry or not r.cleared then return nil end;entry=r.id end
+  f.rooms[#f.rooms+1]=room;f.byId[r.id]=room
+ end
+ if not entry or openReceipts~=f.opened or chestRooms>f.chests then return nil end;f.entry=entry
+ if f.gate~=nil and(not integer(f.gate,1,f.totalRooms)or f.gate~=boss)then return nil end
+ if f.bossActive and(not f.gate or not f.hasKey)then return nil end
+ for _,r in ipairs(f.rooms)do for _,id in ipairs(r.neighbors)do
+  local other=f.byId[id];if not other or not table.find(other.neighbors,r.id)then return nil end
+ end end
+ local seen,queue={[entry]=true},{entry}
+ for _,id in ipairs(queue)do for _,nextId in ipairs(f.byId[id].neighbors)do
+  if not seen[nextId]then seen[nextId]=true;queue[#queue+1]=nextId end
+ end end
+ if #queue~=#f.rooms then return nil end
+ table.sort(f.rooms,function(a,b)return a.id<b.id end)
+ return f
+end
+function P.fullClear(f)
+ if type(f)~='table'or not f.byId or #f.rooms~=f.totalRooms or not f.hasKey or not f.gate
+  or f.opened~=f.chests then return false end
+ local receipts=0
+ for _,r in ipairs(f.rooms)do
+  if r.kind~='boss'and(not r.cleared or r.kind=='unknown')then return false end
+  if(r.kind=='treasure'or r.kind=='red_gate')and r.chest~='open'then return false end
+  if r.chest=='open'then receipts+=1 end
+ end
+ return receipts==f.chests and receipts==f.opened
+end
+local function unfinished(r)
+ return r.kind~='boss'and(not r.cleared or r.kind=='unknown'
+  or((r.kind=='treasure'or r.kind=='red_gate')and r.chest~='open'))
+end
+function P.next(f,current)
+ local function wait(reason)return {kind='wait',reason=reason}end
+ if type(f)~='table'or not f.byId or not integer(current,1,f.totalRooms)or not f.byId[current]then return wait('Current Dungeon room is unconfirmed.')end
+ local r=f.byId[current]
+ if r.kind=='boss'then
+  if f.bossActive and f.gate==current then return {kind='combat',room=current,boss=true}end
+  return wait('Waiting for native boss activation.')
+ end
+ if f.bossActive then return wait('Boss activation observed; waiting for native boss-room admission.')end
+ if r.kind=='unknown'then return wait('Waiting for the native room reveal.')end
+ if fights[r.kind]and not r.cleared then return {kind='combat',room=current}end
+ if r.kind=='treasure'or r.kind=='red_gate'then
+  if r.chest=='closed'then return {kind='chest',room=current}end
+  if r.chest~='open'then return wait('Waiting for the room chest acknowledgement.')end
+ end
+ local queue,seen,first={current},{[current]=true},{}
+ local destination
+ for _,id in ipairs(queue)do
+  if id~=current and unfinished(f.byId[id])then destination=id;break end
+  for _,nextId in ipairs(f.byId[id].neighbors)do
+   if not seen[nextId]and f.byId[nextId].kind~='boss'then
+    seen[nextId]=true;first[nextId]=first[id]or nextId;queue[#queue+1]=nextId
+   end
+  end
+ end
+ if destination then return {kind='move',room=destination,step=first[destination]}end
+ if not P.fullClear(f)then return wait('Finishing remaining rooms and chest acknowledgements before the boss.')end
+ local boss=f.gate
+ queue,seen,first={current},{[current]=true},{}
+ for _,id in ipairs(queue)do
+  if id==boss then break end
+  for _,nextId in ipairs(f.byId[id].neighbors)do
+   if not seen[nextId]then seen[nextId]=true;first[nextId]=first[id]or nextId;queue[#queue+1]=nextId end
+  end
+ end
+ if not seen[boss]then return wait('The native boss route is unconfirmed.')end
+ if first[boss]==boss then return {kind='boss',room=boss}end
+ return {kind='move',room=boss,step=first[boss]}
+end
+function P.center(f,id)
+ local r=type(f)=='table'and f.byId and f.byId[id]
+ if not r then return nil end
+ return {x=f.ground.x+r.x*f.ground.spacing,z=f.ground.z+r.z*f.ground.spacing}
+end
+function P.inRoom(f,id,x,z)
+ local center=P.center(f,id)
+ if not center or not finite(x)or not finite(z)then return false end
+ local radius=f.ground.spacing*0.48
+ return math.abs(x-center.x)<=radius and math.abs(z-center.z)<=radius
+end
+function P.entry(rank,access,native)
+ if not ranks[rank]or(access~='public'and access~='friends')or type(native)~='table'
+  or not integer(native.highest,0,6)or not integer(native.keys,0,1e12)
+  or(native.access~='open'and native.access~='trial'and native.access~='locked')then return nil,'Dungeon key and unlock observations are unavailable.'end
+ if native.access=='locked'then return false,'Dungeons are locked by the native game.'end
+ if native.access=='trial'and rank~='E'then return false,'Finish the native Dungeon trial before this rank.'end
+ if ranks[rank]>math.max(1,native.highest)then return false,'The selected Dungeon rank is locked.'end
+ if native.keys<1 then return false,'Waiting for a Dungeon Key.'end
+ return true
+end
+return P
+
+ end)()
+ local newDungeon=(function()
+-- Dedicated Dungeon controller. All effects are delegated through owned native ports.
+return function(ports,P,J)
+ local C={journal=nil,loaded=false,revision=0,busy=false,pending=nil,fight=nil}
+ local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
+ local function text(s)return type(s)=='string'and #s>0 and #s<=256 end
+ local function wait(message,intentional)
+  C.fight=nil;ports.status(message,intentional==true)
+  return {kind='wait',reason=message}
+ end
+ local function owner(o)
+  local revision=C.revision
+  local id=C.journal and C.journal.id
+  return function()return C.revision==revision and ports.current(o)==true and(not id or C.journal and C.journal.id==id)end
+ end
+ local function commit(record,o)
+  local owns=owner(o)
+  if not record or not owns()then return false end
+  local ok,saved=pcall(ports.save,record,owns)
+  if not ok or saved~=true or not owns()then return false end
+  C.journal=record;return true
+ end
+ local function run(o)
+  local s=o.snapshot
+  if o.mode~='dungeon'or type(s)~='table'or s.gamemodeId~='dungeon'or not text(s.runId)
+   or not finite(s.startedAtServerTime)or s.startedAtServerTime<=0 or s.activityId~=o.activityId
+   or not P.activity(s.activityId)then return nil end
+  return s
+ end
+ local function fresh(o,rank,access)
+  return J.new(ports.id(),rank or o.rank,access or o.access,o.userId)
+ end
+ local function load(o)
+  if C.loaded then return C.journal~=nil end
+  local state,value
+  if not C.manual then
+   local ok,a,b=pcall(ports.load);if ok then state,value=a,b end
+   if state=='ok'then
+    C.journal=J.validate(value,o.userId);C.loaded=true;C.recovered=C.journal~=nil;C.recordBlocked=C.journal==nil
+    return C.journal~=nil
+   end
+   if state~='missing'then C.loaded=state=='corrupt';C.recordBlocked=state=='corrupt';return false end
+  end
+  local snapshot=run(o)
+  local rank=snapshot and P.activity(snapshot.activityId)or o.rank
+  if not commit(fresh(o,rank,o.access),o)then return false end
+  C.manual=false;C.loaded=true;return true
+ end
+ local function progress(o)
+  local j=C.journal;local before=C.progress
+  local now={run=j.runId,room=o.room,opened=o.floor and o.floor.opened}
+  if not before or before.run~=now.run or before.room~=now.room
+   or finite(now.opened)and finite(before.opened)and now.opened>before.opened then
+   if ports.progress then ports.progress('snapshot')end
+  end
+  C.progress=now
+ end
+ local function dispatch(kind,payload,o)
+  local owns=owner(o)
+  if not owns()then return false,'unsent'end
+  local ok,sent,receipt=pcall(ports.dispatch,kind,payload,owns,o)
+  -- This records transport only. A synchronous native acknowledgement may
+  -- retire the captured lease after dispatch; it must not erase the sent latch.
+  return ok and sent==true,ok and receipt or'unknown'
+ end
+ local function request(kind,updates,payload,o)
+  local owns=owner(o)
+  if ports.prepare then
+   local ok,ready=pcall(ports.prepare,kind,owns,o)
+   if not ok or ready~=true or not owns()then return false,'Waiting for Dungeon settings storage and continuation readiness.'end
+  end
+  if ports.authorized then
+   local ok,allowed=pcall(ports.authorized,kind,o)
+   if not ok or allowed~=true then return false,'Dungeon repeat settings changed; checking the current choice.'end
+  end
+  local before=C.journal
+  if not commit(J.change(before,updates),o)then return false,'Could not preserve the Dungeon action intent.'end
+  local sent,receipt=dispatch(kind,payload,o)
+  if not sent and receipt=='unsent'then
+   local prior=J.rollbackUnsent(C.journal,before,kind)
+   if not prior or not commit(prior,o)then return false,'Dungeon action was not sent; waiting to reconcile its entry record.'end
+   return false,'Dungeon action was not sent; waiting for current settings and native readiness.'
+  end
+  -- A thrown/unknown transport may already have reached the game. Keep its
+  -- write-ahead record until positive native reconciliation, never resend it.
+  return true
+ end
+ local function action(a,o)
+  if a.kind=='combat'then
+   C.pending=nil;C.fight={context=o,owner=owner(o)}
+   ports.status(a.boss and'Fighting the native Dungeon boss.'or('Fighting Dungeon room '..tostring(o.room)..'.'),false)
+   return a
+  end
+  if a.kind=='wait'then return wait(a.reason)end
+  if o.safeFarm==true and(a.kind=='move'or a.kind=='boss'and o.nearBoss~=true)then
+   return wait('Dungeon movement paused while Safe Farm is ON.',true)
+  end
+  local key=a.kind..':'..tostring(o.room)..':'..tostring(a.step or a.room)
+  local now=ports.clock()
+  if not C.pending or C.pending.key~=key then C.pending={key=key,started=now,attempts=0,nextAt=now}end
+  local pending=C.pending
+  if pending.sent and a.kind=='boss'then
+   if o.safeFarm~=true and now>=pending.nextAt and now-pending.started<40 and(pending.walks or 0)<5 then
+    pending.walks=(pending.walks or 0)+1;pending.nextAt=now+6
+    dispatch('walkBoss',a,o)
+   end
+   return wait('Waiting for native boss-room admission.')
+  end
+  if now-pending.started>=30 then pending.started,pending.attempts,pending.nextAt=now,0,now end
+  if now<pending.nextAt then return wait('Waiting for the native Dungeon action acknowledgement.')end
+  if pending.attempts>=3 or now-pending.started>=12 then return wait('Dungeon action remains unconfirmed; waiting for fresh native progress.')end
+  pending.attempts+=1;pending.nextAt=now+2
+  local label=a.kind=='chest'and'Opening Dungeon room chest; waiting for its native acknowledgement.'
+   or a.kind=='boss'and'Opening the native boss gate after the remaining rooms and chests.'
+   or('Moving to discovered Dungeon room '..tostring(a.step)..'.')
+  ports.status(label,false)
+  pending.sent=dispatch(a.kind,a,o)or pending.sent
+  return {kind='wait',reason=label}
+ end
+ local function overworld(o)
+  local j=C.journal
+  if j.phase=='returning'or j.phase=='returned'then
+   if not o.repeatRun then ports.stop('Dungeon repeat stopped after returning.');return {kind='wait'}end
+   if j.phase~='returned'and not commit(J.change(j,{phase='returned'}),o)then return wait('Could not preserve the confirmed Dungeon return.')end
+   if not commit(fresh(o),o)then return wait('Could not preserve the next Dungeon entry.')end
+   C.pending=nil;return wait('Dungeon return confirmed; preparing the next selected rank.')
+  end
+  if j.phase=='admitted'or j.phase=='terminal'or j.phase=='retrying'then
+   return wait('Previous Dungeon outcome or Retry is unconfirmed; entry held to avoid another key attempt.',true)
+  end
+  if o.lobbyKnown~=true then return wait('Waiting for native Dungeon party observations.')end
+  local lobby=o.lobby
+  if lobby then
+   local solo=lobby.solo==true and j.rank=='E'and o.entry and o.entry.access=='trial'
+   if lobby.owner~=true or lobby.rank~=j.rank or(lobby.access~=j.access and not solo)then
+    return wait('Resolve the existing party or mismatched Dungeon selection before entry.',true)
+   end
+   if j.lobbyId and lobby.id~=j.lobbyId or j.portalId and lobby.portalId~=j.portalId then
+    return wait('The owned Dungeon portal changed while an entry was pending.',true)
+   end
+   if j.startSent then return wait('Waiting for the owned Dungeon portal and native countdown.',lobby.countdownActive==true or C.recovered==true)end
+   if lobby.state~='selecting'then return wait('Waiting for the native Dungeon party state.',true)end
+   if lobby.ready~=false then return wait('Waiting for native party readiness or its active countdown.',lobby.ready==true)end
+   if lobby.blocked then return wait(tostring(lobby.blocked),true)end
+   if j.phase~='selected'then
+    local updates={phase='selected',lobbyId=lobby.id,portalId=lobby.portalId}
+    if not commit(J.change(j,updates),o)then return wait('Could not preserve the selected Dungeon lobby.')end
+    j=C.journal
+   end
+   if o.nearAltar~=true then
+    if o.safeFarm==true then return wait('Dungeon altar movement paused while Safe Farm is ON.',true)end
+    ports.status('Approaching the native Dungeon altar.',false);dispatch('altar',{},o)
+    return {kind='wait'}
+   end
+   local requested,reason=request('start',{phase='starting',startSent=true},{},o)
+   if not requested then return wait(reason)end
+   ports.status('Starting the owned Dungeon portal; waiting for native entry.',false)
+   return {kind='wait'}
+  end
+  if j.selectionSent or j.startSent then return wait('Waiting for the pending Dungeon entry to reconcile; no duplicate request will be sent.',C.recovered==true)end
+  local allowed,reason=P.entry(j.rank,j.access,o.entry)
+  if allowed~=true then return wait(reason,allowed==false)end
+  if o.safeFarm==true and o.nearAltar~=true then return wait('Dungeon altar movement paused while Safe Farm is ON.',true)end
+  local requested,reason=request('select',{phase='selecting',selectionSent=true},{rank=j.rank,access=j.access},o)
+  if not requested then return wait(reason)end
+  ports.status('Selecting an owned '..j.rank..'-rank Dungeon portal.',false)
+  return {kind='wait'}
+ end
+ local function results(o,s)
+  local j=C.journal
+  if s.runId~=j.runId or s.startedAtServerTime~=j.startedAt then return wait('Dungeon results identity is unconfirmed.')end
+  if s.status~='victory'and s.status~='defeat'then return wait('Dungeon result status is unconfirmed.')end
+  if j.phase=='admitted'then
+   if not commit(J.change(j,{phase='terminal',outcome=s.status}),o)then return wait('Could not preserve the native Dungeon result.')end
+   j=C.journal
+  end
+  if j.outcome~=s.status then return wait('Dungeon result observations conflict.')end
+  if j.phase=='retrying'then return wait('Native Retry requested; waiting for a different run and fresh floor.')end
+  if j.phase=='returning'then return wait('Waiting for the native Dungeon overworld return.')end
+  if not o.repeatRun or s.status~='victory'or not j.fullClear then
+   local label=s.status=='defeat'and'Dungeon defeat confirmed; stopped at results.'
+    or not j.fullClear and'Dungeon result confirmed; full clear was not confirmed. Stopped for review.'
+    or'Dungeon complete; stopped at results.'
+   ports.stop(label);return {kind='wait',reason=label}
+  end
+  if o.resultReady~=true then return wait('Waiting for native Dungeon results and presentation to settle.')end
+  local changed=o.rank~=j.rank or o.access~=j.access
+  if not changed and o.retryReady==nil then return wait('Native Dungeon Retry availability is unconfirmed.')end
+  if not changed and o.retryReady==true then
+   local requested,reason=request('retry',{phase='retrying',retrySent=true},{},o)
+   if not requested then return wait(reason)end
+   ports.status('Retrying Dungeon in this server; waiting for a new run.',false)
+   return {kind='wait'}
+  end
+  if o.lobbyReady~=true then return wait('Waiting for the native Dungeon return action.')end
+  local requested,reason=request('lobby',{phase='returning',returnSent=true},{},o)
+  if not requested then return wait(reason)end
+  ports.status('Returning to open an owned portal with the next selected settings.',false)
+  return {kind='wait'}
+ end
+ local function dungeon(o)
+  local j,s=C.journal,run(o)
+  if not s then return wait('Waiting for the current native Dungeon run identity.')end
+  if j.phase=='retrying'then
+   if s.status~='ongoing'or s.runId==j.runId or s.startedAtServerTime<=j.startedAt
+    or not o.floor or o.floor.opened~=0 or o.floor.hasKey or o.room~=o.floor.entry
+    or P.activity(s.activityId)~=j.rank then return wait('Native Retry pending; fresh run admission is not yet confirmed.')end
+   local nextRecord=fresh(o,j.rank,j.access)
+   nextRecord=nextRecord and J.change(nextRecord,{phase='admitted',runId=s.runId,activityId=s.activityId,startedAt=s.startedAtServerTime})
+   if not commit(nextRecord,o)then return wait('Could not preserve the fresh Retry run.')end
+   C.pending=nil;j=C.journal
+  elseif j.phase=='new'or j.phase=='selecting'or j.phase=='selected'or j.phase=='starting'then
+   if s.status~='ongoing'or not o.floor or P.activity(s.activityId)~=j.rank then return wait('Waiting for native Dungeon admission and a coherent floor.')end
+   if not commit(J.change(j,{phase='admitted',runId=s.runId,activityId=s.activityId,startedAt=s.startedAtServerTime}),o)then return wait('Could not preserve Dungeon admission.')end
+   C.pending=nil;j=C.journal
+  end
+  if s.runId~=j.runId or s.activityId~=j.activityId or s.startedAtServerTime~=j.startedAt then return wait('The Dungeon run changed without a confirmed admission.')end
+  if s.status~='ongoing'then return results(o,s)end
+  if j.phase~='admitted'or not o.floor then return wait('Waiting for coherent current Dungeon room state.')end
+  if P.fullClear(o.floor)and not j.fullClear then
+   if not commit(J.change(j,{fullClear=true}),o)then return wait('Could not preserve the full-clear boss admission checkpoint.')end
+  end
+  progress(o)
+  return action(P.next(o.floor,o.room),o)
+ end
+ function C:tick()
+  if self.busy then return {kind='wait'}end
+  self.busy=true;self.fight=nil
+  local revision=self.revision
+  local ok,result=pcall(function()
+   local o=ports.observe()
+   if type(o)~='table'or o.ready~=true then return wait('Waiting for loaded Dungeon observations.')end
+   if type(o.intentionalHold)=='string'then return wait(o.intentionalHold,true)end
+   if ports.current(o)~=true then return wait('Waiting for loaded Dungeon observations.')end
+   if o.mode~='overworld'and o.mode~='dungeon'then return wait('Waiting for a supported Dungeon or overworld context.')end
+   if not load(o)then
+    return wait(C.recordBlocked and'Dungeon entry record is invalid; use a deliberate OFF/ON cycle to start again.'
+     or'Waiting for verified Dungeon entry storage.',C.recordBlocked==true)
+   end
+   if o.mode=='overworld'then return overworld(o)end
+   if o.mode=='dungeon'then return dungeon(o)end
+   return wait('Waiting for a supported Dungeon or overworld context.')
+  end)
+  if self.revision~=revision then return {kind='wait'}end
+  self.busy=false
+  if not ok then return wait('Dungeon observations or native action failed; waiting for verified state.')end
+  return result
+ end
+ function C:reset(manual)
+  self.revision+=1;self.busy=false;self.pending=nil;self.fight=nil;self.loaded=false;self.journal=nil;self.progress=nil;self.manual=manual==true;self.recovered=false;self.recordBlocked=false
+ end
+ function C:fightOwner()
+  local held=self.fight
+  return function()return held~=nil and self.fight==held and held.owner()end
+ end
+ function C:targetAllowed(position)
+  local held=self.fight
+  return held~=nil and held.owner()and type(position)=='table'and P.inRoom(held.context.floor,held.context.room,position.x,position.z)
+ end
+ return C
+end
+
+ end)()
+ local installNative=(function()
+-- Native adapter for the supplied game. Recovered source is not embedded/executed.
+return function(E,P,J,newDungeon)
+ if E.gameId~=10778033190 then return nil end
+ local R,H,U,W,RS,player=E.Runtime,E.Hub,E.UI,E.workspace,E.storage,E.player
+ local D={generation=E.combat.generation,epoch=0,retired={},retiredOrder={},activeCalls={},ports={}}
+ local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
+ local function text(s)return type(s)=='string'and #s>0 and #s<=256 end
+ local function enabled(c)return c and c.Value==true end
+ local function path(root,name)
+  for part in name:gmatch('[^.]+')do root=root and root:FindFirstChild(part)end
+  return root
+ end
+ local function module(name)
+  local object=path(RS,name)
+  if not object or not object:IsA('ModuleScript')then return nil end
+  local ok,value=pcall(E.safeRequire,object)
+  if not ok or path(RS,name)~=object then return nil end
+  return value,object
+ end
+ local function peek(f,state)
+  if not f or type(f.peek)~='function'or type(state)~='table'then return nil,false end
+  local ok,value=pcall(f.peek,state);return value,ok
+ end
+ local function base()
+  return R.alive and R.ready==true and E.sessionAlive()and enabled(U.AutoDungeonToggle)
+   and H.isCombatRunCurrent('dungeon',D.generation)
+ end
+ local function retireId(id)
+  if id and not D.retired[id]then
+   D.retired[id]=true;D.retiredOrder[#D.retiredOrder+1]=id
+   if #D.retiredOrder>128 then D.retired[table.remove(D.retiredOrder,1)]=nil end
+  end
+ end
+ local function invalidateCharacter()
+  D.snapshot=nil;D.snapshotState=nil;D.snapshotWorld=nil;D.epoch+=1
+  if D.controller then D.controller.fight=nil end
+ end
+ local function retire()retireId(D.boundRunId);D.boundRunId=nil;invalidateCharacter()end
+ D.mode=W:GetAttribute('GamemodeId');D.state=RS:FindFirstChild('GamemodeState')
+ local function sync()
+  local mode,state=W:GetAttribute('GamemodeId'),RS:FindFirstChild('GamemodeState')
+  if mode~=D.mode or state~=D.state then retire();D.mode,D.state=mode,state end
+ end
+ local function bind()
+  local remote=E.remote('MatchResults_Snapshot')
+  if remote==D.remote then return end
+  if D.connection then R.disconnect(D.connection);D.connection=nil end
+  D.remote=remote
+  if not remote or not remote:IsA('RemoteEvent')then return end
+  D.connection=R.connect(remote.OnClientEvent,function(raw)
+   sync()
+   local state=D.state
+   if not R.alive or D.remote~=remote or D.mode~='dungeon'or not state or type(raw)~='table'
+    or raw.gamemodeId~='dungeon'or raw.activityId~=state:GetAttribute('ActivityId')
+    or not P.activity(raw.activityId)or not text(raw.runId)or D.retired[raw.runId]
+    or not finite(raw.startedAtServerTime)or raw.startedAtServerTime<=0
+    or(raw.status~='ongoing'and raw.status~='victory'and raw.status~='defeat')then return end
+   if D.boundRunId~=raw.runId then retireId(D.boundRunId)end;D.boundRunId=raw.runId
+   D.snapshot={gamemodeId='dungeon',activityId=raw.activityId,runId=raw.runId,startedAtServerTime=raw.startedAtServerTime,
+    status=raw.status,noRetry=raw.noRetry,continueReadyAt=raw.continueReadyAt}
+   D.snapshotState=state;D.snapshotWorld=H.worldCacheEpoch or 0
+   if H.observeGameplaySnapshot then H.observeGameplaySnapshot(raw)end
+  end)
+ end
+ R.connect(W:GetAttributeChangedSignal('GamemodeId'),sync)
+ if player.CharacterAdded then R.connect(player.CharacterAdded,invalidateCharacter)end
+ local function access()
+  local v=U.DungeonAccessDropdown and U.DungeonAccessDropdown.Value
+  return(v=='Public'or v=='Público')and'public'or(v=='Friends Only'or v=='Apenas Amigos')and'friends'or nil
+ end
+ local function filename()
+  if not finite(player.UserId)or player.UserId<=0 then return nil end
+  return string.format('cosmic_dungeon_entry_v1_%d_%d.json',E.gameId,player.UserId)
+ end
+ local function ioKey()local name=filename();return name and'__COSMIC_DUNGEON_IO_'..name end
+ function D.ports.load()
+  local name,key=filename(),ioKey()
+  if not name or E.box[key]or type(E.isfile)~='function'or type(E.readfile)~='function'then return 'unavailable'end
+  local exists,found=pcall(E.isfile,name)
+  if not exists or type(found)~='boolean'then return 'unavailable'end
+  if not found then return 'missing'end
+  local ok,body=pcall(E.readfile,name)
+  if not ok or type(body)~='string'or #body>8192 then return 'unavailable'end
+  local parsed,value=pcall(E.decode,body)
+  if not parsed then return 'corrupt'end
+  return 'ok',value
+ end
+ function D.ports.save(record,current)
+  local name,key=filename(),ioKey()
+  if not name or E.box[key]or type(E.writefile)~='function'or type(E.readfile)~='function'
+   or not J.validate(record,player.UserId)or not current()then return false end
+  local lease={};E.box[key]=lease
+  -- This file-only helper is deliberately not cancelled with the combat worker.
+  -- Its returning owner releases the shared writer; no game action occurs here.
+  E.task.spawn(function()
+   local ok,result=pcall(function()
+    if not current()then return false end
+    local body=E.encode(record)
+    if type(body)~='string'or #body>8192 or not current()then return false end
+    local written=E.writefile(name,body)
+    if written==false or not current()then return false end
+    local echo=E.readfile(name)
+    if echo~=body or not current()then return false end
+    return J.validate(E.decode(echo),player.UserId)~=nil
+   end)
+   lease.done=true;lease.ok=ok and result==true
+   if E.box[key]==lease then E.box[key]=nil end
+  end)
+  local deadline=E.clock()+8
+  while not lease.done and current()and E.clock()<deadline do E.task.wait(.03)end
+  return lease.done==true and lease.ok==true and current()
+ end
+ local function altar()
+  local ok,list=pcall(E.tagged,'DungeonAltar')
+  if not ok or type(list)~='table'then return nil end
+  for i,model in ipairs(list)do
+   if i>16 then break end
+   local rift=model:FindFirstChild('Rift')
+   if model:IsDescendantOf(W)and rift and rift:IsA('BasePart')and E.finitePosition(rift.Position)then return rift end
+  end
+ end
+ local function entry(f)
+  local data=module('Client.services.ClientDataService')
+  local quest=module('Client.services.ClientQuestContext')
+  local rules=module('Shared.PartyRules')
+  local config=module('Config.Dungeon')
+  if not data or type(data.Fusion)~='table'or not rules or type(rules.dungeonAccess)~='function'
+   or not config or type(config.isAvailable)~='function'then return nil end
+  local available,open=pcall(config.isAvailable)
+  if not available or type(open)~='boolean'then return nil end
+  if not open then return {access='locked'}end
+  local context,known=peek(f,quest)
+  local highest,highKnown=peek(f,data.Fusion.HighestDungeonRank)
+  local counts=data.Fusion.ItemCounts
+  local keys,keyKnown=peek(f,type(counts)=='table'and counts.dungeon_key)
+  if not known or type(context)~='table'then return nil end
+  local ok,a=pcall(rules.dungeonAccess,context)
+  if E.dataReady and E.dataReady()~=true and(keys==0 or highest==0 or a=='locked'or a=='trial')then return nil end
+  return {access=ok and a or nil,highest=highKnown and highest or nil,keys=keyKnown and keys or nil}
+ end
+ function D.current(o)
+  if type(o)~='table'or not base()or D.epoch~=o.epoch or E.getCharacter()~=o.character or E.getRoot()~=o.root
+   or W:GetAttribute('GamemodeId')~=o.mode or RS:FindFirstChild('GamemodeState')~=o.state
+   or player:GetAttribute('DungeonRoom')~=o.room then return false end
+  if(H.worldCacheEpoch or 0)~=o.worldEpoch and not o.travel then return false end
+  if o.travel then local world=E.worldId();if o.mode~='overworld'or(world~=o.world and world~='champion_city')then return false end end
+  if o.state and o.state:GetAttribute('ActivityId')~=o.activityId then return false end
+  if o.mode=='dungeon'and(not o.state or o.state:GetAttribute('Dungeon')~=o.floorRaw)then return false end
+  if not o.globals or not o.fusion or path(RS,'Client.services.ClientUIService.UIGlobals')~=o.globalsSource
+   or path(RS,'Packages.Fusion')~=o.fusionSource or not o.presentation
+   or path(RS,'Client.services.ClientPresentationService')~=o.presentationSource then return false end
+  local window,windowKnown=peek(o.fusion,o.globals.CurrentWindowId)
+  local suppressed,inputKnown=peek(o.fusion,o.presentation.GameplayInputSuppressed)
+  if not windowKnown or not inputKnown or type(suppressed)~='boolean'then return false end
+  local terminal=o.snapshot and(o.snapshot.status=='victory'or o.snapshot.status=='defeat')
+  local inputAllowed=(window==nil and not suppressed)or(o.mode=='overworld'and window=='DungeonSelect')
+   or(o.mode=='dungeon'and terminal and window=='MatchResults')
+  if not inputAllowed then return false end
+  local s=D.snapshot
+  if(o.snapshot and o.snapshot.runId)~=(s and s.runId)or(o.snapshot and o.snapshot.status)~=(s and s.status)
+   or(o.snapshot and o.snapshot.startedAtServerTime)~=(s and s.startedAtServerTime)then return false end
+  if o.lobbySource and o.lobbyService then
+   local latest,known=peek(o.fusion,o.lobbyService.CurrentLobby)
+   if not known or latest~=o.lobbySource then return false end
+  end
+  return true
+ end
+ local function resultControls(o)
+  if not H.scanRaidUi or not H.currentCombatPresentation then return end
+  local ui=H.scanRaidUi()
+  if not ui or ui.loading or not H.currentCombatPresentation(ui)then return end
+  local own=ui.resultOwner
+  if not own then return end
+  local function role(button,r)
+   if not button or not r then return nil end
+   if not H.currentRaidRole(button,r,own.gui,own.playerGui,true)then return nil end
+   return button.Active~=false and button.Interactable~=false
+  end
+  if own.primary.action=='retry'then o.retryReady=role(ui.resultPresentation,own.primary)
+  elseif own.other and own.other.action=='retry'then o.retryReady=role(own.otherButton,own.other)end
+  if own.primary.action=='leave'then o.lobbyReady=role(ui.resultPresentation,own.primary)
+  elseif own.other and own.other.action=='leave'then o.lobbyReady=role(own.otherButton,own.other)end
+  if o.snapshot and o.snapshot.noRetry==true then o.retryReady=false end
+  local current=function()return D.current(o)end
+  local clear=H.rewardContinueClear and H.rewardContinueClear(current)==true
+  local at=o.snapshot and o.snapshot.continueReadyAt
+  o.resultReady=clear and(at==nil or finite(at)and E.serverNow()>=at)and ui.resultsVisible==true
+ end
+ function D.ports.observe()
+  sync();bind()
+  local state=D.state;local character,root=E.getCharacter(),E.getRoot()
+  local o={userId=player.UserId,ready=base()and character~=nil and root~=nil,mode=D.mode,epoch=D.epoch,
+   worldEpoch=H.worldCacheEpoch or 0,world=E.worldId(),state=state,character=character,root=root,
+   rank=U.DungeonRankDropdown and U.DungeonRankDropdown.Value,access=access(),repeatRun=enabled(U.DungeonRepeatToggle),
+   safeFarm=enabled(U.SafeFarmToggle),room=player:GetAttribute('DungeonRoom'),activityId=state and state:GetAttribute('ActivityId')}
+  o.floorRaw=state and state:GetAttribute('Dungeon')
+  if type(o.floorRaw)=='string'and #o.floorRaw<=262144 then
+   local ok,value=pcall(E.decode,o.floorRaw);if ok then o.floor=P.floor(value)end
+  end
+  if D.snapshotState==state and D.snapshotWorld==o.worldEpoch then o.snapshot=D.snapshot end
+  local f,fSource=module('Packages.Fusion');o.fusion=f;o.fusionSource=fSource
+  o.globals,o.globalsSource=module('Client.services.ClientUIService.UIGlobals')
+  o.presentation,o.presentationSource=module('Client.services.ClientPresentationService')
+  local window,windowKnown=peek(f,o.globals and o.globals.CurrentWindowId)
+  local suppressed,inputKnown=peek(f,o.presentation and o.presentation.GameplayInputSuppressed)
+  local terminal=o.snapshot and(o.snapshot.status=='victory'or o.snapshot.status=='defeat')
+  if windowKnown and inputKnown and type(suppressed)=='boolean'and type(window)=='string'
+   and window~=''and not(o.mode=='overworld'and window=='DungeonSelect')
+   and not(o.mode=='dungeon'and terminal and window=='MatchResults')then
+   o.intentionalHold='Close the native window to continue Auto Dungeon.'
+  end
+  local lobby=module('Client.services.ClientLobbyService');o.lobbyService=lobby
+  local raw,known=peek(f,lobby and lobby.CurrentLobby)
+  o.lobbyKnown=known;o.lobbySource=raw
+  if known and type(raw)=='table'then
+   local ready,readyKnown=peek(f,lobby.IsReady)
+   if not readyKnown then ready=nil end
+   local gd=type(raw.gamemodeData)=='table'and raw.gamemodeData or{}
+   local portal=type(raw.portal)=='table'and raw.portal or nil
+   local blocked
+   if type(raw.memberUserIds)=='table'and type(raw.memberBlockReasons)=='table'then
+    local index=table.find(raw.memberUserIds,player.UserId)
+    local reason=index and raw.memberBlockReasons[index]
+    if not index or type(reason)~='string'then blocked='Waiting for native party membership and restrictions.'
+    elseif reason~=''then blocked=reason end
+   else blocked='Waiting for native party restrictions.'end
+   o.lobby={id=raw.id,rank=raw.gamemodeId=='dungeon'and gd.dungeonRank or nil,
+    access=portal and portal.access,portalId=portal and portal.id,solo=gd.dungeonSolo==true,
+    state=raw.state,owner=raw.leaderUserId==player.UserId,ready=ready,blocked=blocked}
+   local ends=portal and portal.endsAt or raw.countdownEndsAt
+   o.lobby.countdownActive=finite(ends)and ends>=E.serverNow()
+  end
+  o.entry=entry(f)
+  local rift=altar();o.altar=rift
+  o.nearAltar=rift~=nil and root~=nil and E.distance(root.Position,rift.Position)<=26
+  o.nearBoss=E.nearBossGate and E.nearBossGate(o)==true
+  if o.snapshot and o.snapshot.status~='ongoing'then resultControls(o)end
+  D.observation=o
+  return o
+ end
+ local function nativeCall(name,method,args,current,mark)
+  local service=module(name);local fn=service and service[method]
+  if type(fn)~='function'or not current()then return false end
+  if mark then mark()end
+  fn(table.unpack(args));return true
+ end
+ local function withOwner(o,current,fn)
+  if not current()or not D.current(o)or H.raidDowntimeJob then return false end
+  local job={kind='dungeon',generation=D.generation,thread=coroutine.running()}
+  H.raidDowntimeJob=job;D.job=job
+  if job.thread then D.activeCalls[job.thread]=true end
+  local function owns()return H.raidDowntimeJob==job and current()and D.current(o)end
+  local ok,result=pcall(fn,owns)
+  if H.raidDowntimeJob==job then H.raidDowntimeJob=nil end
+  if D.job==job then D.job=nil end
+  if job.thread then D.activeCalls[job.thread]=nil end
+  return ok and result==true
+ end
+ function D.ownsSuspendedWorker(worker)return D.activeCalls[worker]==true end
+ function D.ports.authorized(kind,o)
+  if kind~='retry'and kind~='lobby'then return true end
+  return enabled(U.DungeonRepeatToggle)and U.DungeonRankDropdown and U.DungeonRankDropdown.Value==o.rank and access()==o.access
+ end
+ function D.ports.prepare(kind,current,o)
+  if not D.ports.authorized(kind,o)then return false end
+  if kind~='start'and kind~='lobby'then return current()end
+  return withOwner(o,current,function(owns)
+   return(not E.continuation or E.continuation(owns)==true)and owns()and D.ports.authorized(kind,o)
+  end)
+ end
+ function D.ports.dispatch(kind,payload,current,o)
+  if not o then return false,'unsent'end
+  local attempted=false
+  local function mark()attempted=true end
+  local function authorized()return current()and D.ports.authorized(kind,o)end
+  local result=withOwner(o,authorized,function(owns)
+   local j=D.controller.journal
+   if kind=='select'then
+    if not j or j.phase~='selecting'or not j.selectionSent or payload.rank~=j.rank or payload.access~=j.access then return false end
+    local fresh=D.ports.observe()
+    if not owns()or not fresh.lobbyKnown or fresh.lobby~=nil or P.entry(j.rank,j.access,fresh.entry)~=true then return false end
+    return nativeCall('Client.services.ClientLobbyService','SetChosenDungeon',{j.rank,j.access},owns,mark)
+   elseif kind=='start'then
+    if not j or not j.startSent or j.phase~='starting'then return false end
+    local fresh=D.ports.observe();local lobby=fresh.lobby
+    if not owns()or not fresh.nearAltar or not lobby or not lobby.owner or lobby.id~=j.lobbyId or lobby.rank~=j.rank
+     or lobby.ready~=false or lobby.blocked then return false end
+    return nativeCall('Client.services.ClientLobbyService','ToggleReady',{},owns,mark)
+   elseif kind=='retry'or kind=='lobby'then
+    local phase=kind=='retry'and'retrying'or'returning'
+    if not j or j.phase~=phase or j.outcome~='victory'or not j.fullClear then return false end
+    local fresh=D.ports.observe()
+    if not owns()or not fresh.snapshot or fresh.snapshot.runId~=j.runId or fresh.snapshot.status~='victory'
+     or fresh.resultReady~=true or(kind=='retry'and fresh.retryReady~=true)or(kind=='lobby'and fresh.lobbyReady~=true)then return false end
+    return nativeCall('Client.services.ClientMatchResultsService','SetVote',{kind},owns,mark)
+   elseif kind=='altar'then
+    if enabled(U.SafeFarmToggle)then return false end
+    if o.world~='champion_city'then
+     if not text(o.world)or not E.travelCity then return false end
+     o.travel=true;return E.travelCity(o,owns)==true
+    end
+    local rift=altar()
+    return rift~=nil and E.moveAltar~=nil and E.moveAltar(rift,owns)==true
+   elseif kind=='move'then
+    if enabled(U.SafeFarmToggle)or not o.floor or not o.floor.byId[o.room]
+     or not table.find(o.floor.byId[o.room].neighbors,payload.step)or o.floor.byId[payload.step].kind=='boss'then return false end
+    return E.moveRoom~=nil and E.moveRoom(o.floor,payload.step,owns)==true
+   elseif kind=='chest'then
+    return E.openChest~=nil and E.openChest(o,payload.room,owns)==true
+   elseif kind=='walkBoss'then
+    return P.fullClear(o.floor)and E.walkBoss~=nil and E.walkBoss(o,payload.room,owns)==true
+   elseif kind=='boss'then
+    return P.fullClear(o.floor)and E.openBoss~=nil and E.openBoss(o,payload.room,owns)==true
+   end
+   return false
+  end)
+  return result,result and'sent'or attempted and'unknown'or'unsent'
+ end
+ D.ports.current=D.current
+ D.ports.clock=E.clock
+ D.ports.id=E.id
+ local function formatted(message)
+  local o=D.observation or{};local j=D.controller and D.controller.journal
+  local active=o.mode=='dungeon'and P.activity(o.activityId)or nil
+  local floor=o.floor
+  local header='Active rank: '..tostring(active or'unknown')..' | Selected rank: '..tostring(o.rank or'unknown')
+   ..' | Entry rank: '..tostring(j and j.rank or'unknown')
+  local progress='Room: '..tostring(o.room or'unknown')..' | Chests: '..tostring(floor and floor.opened or'unknown')..'/'..tostring(floor and floor.chests or'unknown')
+  local warning=floor and floor.bossActive and not(j and j.fullClear)and'\nRemaining rooms and chests were not confirmed before boss entry.'or''
+  return header..'\n'..progress..'\n'..message..warning
+ end
+ D.ports.status=function(message,intentional)
+  D.status=formatted(message);D.intentionalWait=intentional==true
+  if base()and E.status then E.status(D.status)end
+ end
+ D.ports.stop=function(message)
+  D.stoppedStatus=message
+  if enabled(U.AutoDungeonToggle)then U.AutoDungeonToggle:SetValue(false)end
+  if E.status then E.status(formatted(message))end
+ end
+ D.ports.progress=function(kind)if H.noteGameplayProgress then H.noteGameplayProgress(kind)end end
+ D.controller=newDungeon(D.ports,P,J)
+ function D.resetCycle()D.manualCycle=true;D.controller:reset(true)end
+ function D.tick(generation)
+  if D.generation~=generation then D.generation=generation;D.controller:reset(D.manualCycle==true);D.manualCycle=false end
+  if E.syncWalk then E.syncWalk(player:GetAttribute('DungeonRoom'))end
+  local action=D.controller:tick()
+  if action.kind~='combat'and E.pauseAttacks then E.pauseAttacks(function()return base()and D.controller.fight==nil end)end
+  return action.kind=='combat'
+ end
+ function D.cancel()
+  D.epoch+=1;D.controller:reset(false)
+  local job=D.job;if job and H.raidDowntimeJob==job then H.raidDowntimeJob=nil end;D.job=nil
+  if E.cancelWalk then E.cancelWalk()end
+ end
+ function D.fightOwner()return D.controller:fightOwner()end
+ function D.targetAllowed(ent)
+  local p=E.enemyPosition and E.enemyPosition(ent)
+  return E.finitePosition(p)and D.controller:targetAllowed({x=p.X,z=p.Z})
+ end
+ R.cleanupHandlers[#R.cleanupHandlers+1]=function()D.cancel();if D.connection then R.disconnect(D.connection)end end
+ bind()
+ return D
+end
+
+ end)()
+ local installMovement=(function()
+-- Owned movement/interaction facilities; the controller supplies admission authority.
+return function(E,P)
+ local H,U,W=E.Hub,E.UI,E.workspace
+ local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
+ local function safe()return U.SafeFarmToggle and U.SafeFarmToggle.Value==true end
+ local function roomNode(id)
+  local maps=W:FindFirstChild('Maps');local primary=maps and maps:FindFirstChild('primary')
+  local rooms=primary and primary:FindFirstChild('Rooms');return rooms and rooms:FindFirstChild(tostring(id))
+ end
+ local function grounded(f,id,current)
+  local point=P.center(f,id);local root=E.getRoot()
+  if not point or not root or not E.finitePosition(root.Position)or not current()then return nil end
+  local sample=E.position(point.x,root.Position.Y+8,point.z)
+  if E.stream then E.stream(sample,current)end
+  if not current()or E.getRoot()~=root then return nil end
+  local room=roomNode(id)
+  if not room or not room:IsDescendantOf(W)then return nil end
+  local hit=E.raycast(sample,E.position(0,-40,0),room)
+  if not current()or roomNode(id)~=room or not hit or not E.finitePosition(hit.Position)
+   or not hit.Normal or not finite(hit.Normal.Y)or hit.Normal.Y<.7 or not hit.Instance
+   or not hit.Instance:IsDescendantOf(room)or hit.Instance.CanCollide~=true
+   or not P.inRoom(f,id,hit.Position.X,hit.Position.Z)then return nil end
+  local humanoid=E.getHumanoid();local height=humanoid and humanoid.HipHeight
+  local size=root.Size and root.Size.Y
+  if not finite(height)or height<0 or height>10 or not finite(size)or size<=0 or size>10 then return nil end
+  return E.offset(hit.Position,0,height+size*.5+.2,0)
+ end
+ function E.moveRoom(f,id,current)
+  if safe()or not current()then return false end
+  local function owns()return current()and not safe()end
+  local destination=grounded(f,id,owns)
+  return destination~=nil and owns()and E.pivot(destination,nil,owns,true)==true
+ end
+ function E.moveAltar(rift,current)
+  if safe()or not current()or not rift or not rift:IsA('BasePart')or not rift:IsDescendantOf(W)
+   or not E.finitePosition(rift.Position)then return false end
+  local destination=E.offset(rift.Position,0,2,0)
+  local function owns()return current()and not safe()end
+  return owns()and E.pivot(destination,nil,owns,true)==true
+ end
+ function E.travelCity(o,current)
+  if safe()or o.mode~='overworld'or type(o.world)~='string'or o.world==''or not current()then return false end
+  local remote=E.remote(E.remotes and E.remotes.travel or'Overworld_Travel')
+  if not current()or not remote or not remote:IsA('RemoteFunction')then return false end
+  local invoke=remote.InvokeServer
+  if type(invoke)~='function'or not current()or safe()then return false end
+  local destination=invoke(remote,'champion_city')
+  local function owns()return current()and not safe()end
+  if not owns()or E.kind(destination)~='CFrame'or not E.finitePosition(destination.Position)then return false end
+  if not E.pivot(destination,nil,owns,true)or not owns()then return false end
+  local deadline=E.clock()+5
+  while current()and E.clock()<deadline and E.worldId()~='champion_city'do E.task.wait(.1)end
+  return current()and E.worldId()=='champion_city'
+ end
+ local function chest(o,id)
+  local room=roomNode(id)
+  if not room or id~=o.room then return nil end
+  local list=E.tagged('Chest')
+  if type(list)~='table'then return nil end
+  for index,model in ipairs(list)do
+   if index>64 then break end
+   if model:IsDescendantOf(room)and model:GetAttribute('SharedChestOpen')==false then
+    local part=model:IsA('Model')and model.PrimaryPart or model
+    local prompt=part and part:FindFirstChildWhichIsA('ProximityPrompt',true)
+    if prompt and prompt.Enabled==true then
+     local declared,identity=H.readNativeChestIdentity(prompt)
+     if declared and identity and identity.model==model and identity.key==nil
+      and(identity.claimants==nil or H.chestUserListed(identity.claimants))then return prompt,identity end
+    end
+   end
+  end
+ end
+ function E.openChest(o,id,current)
+  if not current()or not o.floor or not o.floor.byId[id]or o.floor.byId[id].chest~='closed'then return false end
+  return H.withActionLock('chest',function(locked)
+   local function owns()return current()and locked()end
+   if not owns()then return false end
+   local prompt,identity=chest(o,id)
+   if not prompt or not owns()then return false end
+   local anchor,at=E.anchor(prompt);local root=E.getRoot()
+   local range=prompt.MaxActivationDistance
+   if not finite(range)or range<=0 or range>100 or not anchor or not E.finitePosition(at)or not root then return false end
+   range=math.min(7,range)
+   local function canSubmit()
+    if not owns()or not prompt:IsDescendantOf(W)or prompt.Enabled~=true or not identity.model:IsDescendantOf(roomNode(id))
+     or identity.model:GetAttribute('SharedChestOpen')~=false or not H.sameNativeChestIdentity(prompt,identity)then return false end
+    local latest,position=E.anchor(prompt)
+    return latest==anchor and E.getRoot()==root and prompt.MaxActivationDistance>0
+     and E.distance(root.Position,position)<=math.min(7,prompt.MaxActivationDistance)
+   end
+   if E.distance(root.Position,at)>range then
+    if safe()or not owns()then return false end
+    local target=E.offset(at,0,math.min(2.5,range*.5),0)
+    local function movementOwner()return owns()and not safe()end
+    if not E.pivot(target,nil,movementOwner,true)then return false end
+   end
+   if not canSubmit()then return false end
+   return H.submitNativeChest(identity,canSubmit,function()end)==true
+  end)==true
+ end
+ local function bossPrompt()
+  local chosen
+  local list=E.tagged('DungeonBossGate')
+  if type(list)~='table'then return nil end
+  for index,model in ipairs(list)do
+   if index>8 then break end
+   if model:IsDescendantOf(W)and model:IsA('Model')and model.PrimaryPart then
+    if chosen then return nil end;chosen=model
+   end
+  end
+  local prompt=chosen and chosen.PrimaryPart:FindFirstChildWhichIsA('ProximityPrompt',true)
+  return chosen,prompt
+ end
+ function E.nearBossGate()
+  local chosen,prompt=bossPrompt();local root=E.getRoot()
+  if not chosen or not prompt or prompt.Enabled~=true or not root then return false end
+  local _,position=E.anchor(prompt);local range=prompt.MaxActivationDistance
+  return E.finitePosition(position)and finite(range)and range>0 and range<=32 and E.distance(root.Position,position)<=range
+ end
+ function E.openBoss(o,id,current)
+  if not current()or not P.fullClear(o.floor)or id~=o.floor.gate then return false end
+  local chosen,prompt=bossPrompt()
+  if not prompt or prompt.Enabled~=true or not current()then return false end
+  local anchor,position=E.anchor(prompt);local root=E.getRoot();local range=prompt.MaxActivationDistance
+  if not root or not anchor or not E.finitePosition(position)or not finite(range)or range<=0 or range>32 then return false end
+  local function owns()
+   local latest,at=E.anchor(prompt)
+   return current()and chosen:IsDescendantOf(W)and prompt:IsDescendantOf(chosen)and prompt.Enabled==true
+    and latest==anchor and E.getRoot()==root and E.finitePosition(at)
+  end
+  if E.distance(root.Position,position)>range then
+   local function movementOwner()return owns()and not safe()end
+   if not movementOwner()or not E.pivot(E.offset(position,0,2,0),nil,movementOwner,true)then return false end
+  end
+  local remote=E.remote('Dungeon_OpenGate')
+  if not owns()or not remote or not remote:IsA('RemoteEvent')then return false end
+  local fire=remote.FireServer
+  local _,at=E.anchor(prompt)
+  if type(fire)~='function'or not owns()or E.distance(root.Position,at)>prompt.MaxActivationDistance then return false end
+  return pcall(fire,remote)
+ end
+ function E.walkBoss(o,id,current)
+  if safe()or not current()or not P.fullClear(o.floor)or id~=o.floor.gate then return false end
+  local function owns()return current()and not safe()end
+  local target=grounded(o.floor,id,owns);local humanoid=E.getHumanoid();local root=E.getRoot()
+  local move=humanoid and humanoid.MoveTo
+  if not target or not humanoid or type(move)~='function'or not owns()then return false end
+  E.dungeonWalk={root=root,character=E.getCharacter(),generation=E.combat.generation,source=o.room,humanoid=humanoid}
+  if not owns()then return false end
+  move(humanoid,target);return true
+ end
+ function E.syncWalk(room)
+  local held=E.dungeonWalk
+  if not held or held.source==room then return end
+  E.dungeonWalk=nil
+  if held.root==E.getRoot()and held.character==E.getCharacter()and held.generation==E.combat.generation
+   and E.combat.activeMode=='dungeon'and not H.raidDowntimeJob then
+   pcall(held.humanoid.MoveTo,held.humanoid,held.root.Position)
+  end
+ end
+ function E.cancelWalk()local held=E.dungeonWalk;if held then E.syncWalk(-1)end end
+ return E
+end
+
+ end)()
+ local box=_G
+ if typeof(getgenv)=='function'then local ok,value=pcall(getgenv);if ok and type(value)=='table'then box=value end end
+ local collection=game:GetService('CollectionService')
+ local E={Runtime=Runtime,Hub=Hub,UI=UI,combat=CombatState,box=box,workspace=workspace,storage=ReplicatedStorage,
+  player=LocalPlayer,gameId=game.GameId,task=task,clock=os.clock,safeRequire=safeRequire,
+  getCharacter=getCharacter,getRoot=getCharacterRoot,remote=getNetworkRemote,position=Vector3.new,
+  finitePosition=isFiniteVector3,pivot=teleportCharacterTo,anchor=chestPromptAnchor,kind=typeof,
+  sessionAlive=isCurrentHubSessionAlive,enemyPosition=getEcsEnemyPosition,
+  dataReady=function()
+   local d=Runtime.dataReadiness
+   return type(d)=='table'and d.player==LocalPlayer and d.placeId==game.PlaceId and d.jobId==game.JobId
+    and type(d.fullStoreAppliedAt)=='number'and d.fullStoreAppliedAt==d.fullStoreAppliedAt
+    and d.fullStoreAppliedAt>-math.huge and d.fullStoreAppliedAt<math.huge
+  end,
+  remotes={travel=Config.Remotes.OverworldTravel},
+  worldId=function()return Hub.observeOverworldWorldId()end,
+  tagged=function(tag)return collection:GetTagged(tag)end,
+  encode=function(value)return HttpService:JSONEncode(value)end,
+  decode=function(value)return HttpService:JSONDecode(value)end,
+  isfile=isfile,readfile=readfile,writefile=writefile,
+  id=function()return HttpService:GenerateGUID(false)end,
+  getHumanoid=function()local c=getCharacter();return c and c:FindFirstChildOfClass('Humanoid')end,
+  offset=function(point,x,y,z)return point+Vector3.new(x,y,z)end,
+  distance=function(a,b)return(a-b).Magnitude end,
+  serverNow=function()return workspace:GetServerTimeNow()end,
+  status=function(message)setParagraphText(UI.dungeonStatusParagraph,message)end,
+ }
+ E.stream=function(position,current)
+  if not current()then return false end
+  local method=LocalPlayer.RequestStreamAroundAsync
+  if type(method)=='function'then pcall(method,LocalPlayer,position,2)end
+  return current()
+ end
+ E.raycast=function(origin,direction,room)
+  local params=RaycastParams.new()
+  params.FilterType=Enum.RaycastFilterType.Include;params.FilterDescendantsInstances={room};params.RespectCanCollide=true
+  return workspace:Raycast(origin,direction,params)
+ end
+ E.pauseAttacks=function(current)
+  if not current()or os.clock()<(E.nextPauseAt or 0)then return end
+  local remote=getNetworkRemote(Config.Remotes.SetAutoAttack)
+  if not current()or not remote or not remote:IsA('RemoteEvent')then return end
+  local fire=remote.FireServer
+  if type(fire)=='function'and current()and pcall(fire,remote,false)then E.nextPauseAt=os.clock()+.5 end
+ end
+ E.continuation=function(current)
+  if current and not current()then return false end
+  if Hub.savePersistentTogglesState('dungeon')~=true then return false end
+  if current and not current()then return false end
+  local boot=Hub.sessionRecovery
+  return boot and type(boot.armContinuation)=='function'and boot:armContinuation()==true
+ end
+ installMovement(E,Policy)
+ local D=installNative(E,Policy,Journal,newDungeon)
+ Hub.Dungeon=D
+ if D then
+  D.policy=Policy;D.journalPolicy=Journal
+  Hub.tickDungeonFlow=function(mode,generation)return mode=='dungeon'and D.tick(generation)==true end
+  Hub.captureDungeonFightOwner=function(generation)
+   if D.generation~=generation then return function()return false end end
+   return D.fightOwner()
+  end
+  Hub.isDungeonTargetAllowed=function(ent)
+   local health=Components and Components.CurrentHealth and ecsGet(ent,Components.CurrentHealth)
+   return type(health)=='number'and health==health and health>0 and health<math.huge
+    and isEcsEnemyAliveInCurrentWorld(ent)and D.targetAllowed(ent)
+  end
+  Hub.pickDungeonEnemy=function(skipImmune,skipShielded,preferredPack)
+   return findNextEnemy(nil,{'Nearest'},skipImmune,skipShielded,preferredPack,nil,Hub.isDungeonTargetAllowed)
+  end
+  Hub.cancelDungeon=function()D.cancel()end
+  Hub.renderDungeonStatus=function(message)D.ports.status(message,false)end
+ end
+end
+-- END AUTO DUNGEON RUNTIME
+
+
 -- BEGIN FARM IDLE EXPLORATION
 do
  local seeds = {
@@ -21024,6 +22243,7 @@ end
 -- END FARM IDLE EXPLORATION
 
 startCombatLoop = function(mode)
+    if CombatState.activeMode == "dungeon" and Hub.Dungeon then Hub.Dungeon.cancel() end
     if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition() end
     if Hub.prepareRaidDowntimeHandoff then Hub.prepareRaidDowntimeHandoff() end
     if Hub.invalidateRaidTeamWork then Hub.invalidateRaidTeamWork("mode_started") end
@@ -21036,6 +22256,7 @@ startCombatLoop = function(mode)
     CombatState.engageAttempt, CombatState.autoAttackAttempt = nil, nil
     CombatState.raidObservation = nil
 
+    if mode ~= "dungeon" and UI.AutoDungeonToggle and UI.AutoDungeonToggle.Value then UI.AutoDungeonToggle:SetValue(false) end
     if mode ~= "defense" and UI.AutoDefenseToggle and UI.AutoDefenseToggle.Value then UI.AutoDefenseToggle:SetValue(false) end
     -- Mutual exclusion between all five combat modes
     if mode ~= "farm" and UI.AutoFarmToggle and UI.AutoFarmToggle.Value then
@@ -21052,11 +22273,11 @@ startCombatLoop = function(mode)
         UI.AutoTowerToggle:SetValue(false)
     end
 
-    local modeToggle = ({ farm = UI.AutoFarmToggle, boss = UI.AutoBossToggle, raid = UI.AutoRaidToggle, tower = UI.AutoTowerToggle, defense = UI.AutoDefenseToggle })[mode]
+    local modeToggle = ({ farm = UI.AutoFarmToggle, boss = UI.AutoBossToggle, raid = UI.AutoRaidToggle, tower = UI.AutoTowerToggle, defense = UI.AutoDefenseToggle, dungeon = UI.AutoDungeonToggle })[mode]
     if not Hub.isCombatRunCurrent(mode, myGen) or not (modeToggle and modeToggle.Value) then return end
 
     local statusParagraph = ({ farm = UI.farmStatusParagraph, boss = UI.bossStatusParagraph,
-        raid = UI.raidStatusParagraph, tower = UI.towerStatusParagraph, defense = UI.defenseStatusParagraph })[mode]
+        raid = UI.raidStatusParagraph, tower = UI.towerStatusParagraph, defense = UI.defenseStatusParagraph, dungeon = UI.dungeonStatusParagraph })[mode]
     setParagraphText(statusParagraph, L("Iniciando combate...", "Starting combat..."))
 
     CombatState.lastTickAt = os.clock()
@@ -21068,8 +22289,12 @@ startCombatLoop = function(mode)
         local retreatRemote = getNetworkRemote(Config.Remotes.RetreatUnits)
 
         if not Hub.isCombatRunCurrent(mode, myGen) or not (modeToggle and modeToggle.Value) then return end
-        if mode ~= "tower" and mode ~= "defense" and not (Hub.bossFarmTravelBlocked and Hub.bossFarmTravelBlocked(mode, myGen)) and not (mode == "raid" and Hub.raidDowntimeBlocksRaid and Hub.raidDowntimeBlocksRaid()) and not (mode == "raid" and Hub.raidFarmingTeamRequired and Hub.raidFarmingTeamRequired() and not Hub.isRaidFarmingTeamConfirmedForAction()) and not (mode == "raid" and Hub.raidSecretChestHolding and Hub.raidSecretChestHolding()) and autoAttackRemote and autoAttackRemote:IsA("RemoteEvent") then
-            pcall(function() autoAttackRemote:FireServer(true) end)
+        if mode ~= "tower" and mode ~= "defense" and mode ~= "dungeon" and not (Hub.bossFarmTravelBlocked and Hub.bossFarmTravelBlocked(mode, myGen)) and not (mode == "raid" and Hub.raidDowntimeBlocksRaid and Hub.raidDowntimeBlocksRaid()) and not (mode == "raid" and Hub.raidFarmingTeamRequired and Hub.raidFarmingTeamRequired() and not Hub.isRaidFarmingTeamConfirmedForAction()) and not (mode == "raid" and Hub.raidSecretChestHolding and Hub.raidSecretChestHolding()) and autoAttackRemote and autoAttackRemote:IsA("RemoteEvent") then
+            pcall(function()
+                local fire = autoAttackRemote.FireServer
+                if type(fire) == "function" and Hub.isCombatRunCurrent(mode, myGen) and modeToggle.Value
+                    and getCurrentGamemodeId() ~= "dungeon" then fire(autoAttackRemote, true) end
+            end)
         end
 
         local currentTarget = nil
@@ -21091,15 +22316,19 @@ startCombatLoop = function(mode)
             raid = UI.raidStatusParagraph,
             tower = UI.towerStatusParagraph,
             defense = UI.defenseStatusParagraph,
+        dungeon = UI.dungeonStatusParagraph,
         })[mode]
         local lastActiveCombatOrProgressAt = os.clock()
         local wasInsideInstance = isInStageInstance() or isInRaidInstance()
         local towerFightOwner = nil
         local defenseFightOwner = nil
+        local dungeonFightOwner = nil
         local function ownsCombatMovement()
             return Hub.isCombatRunCurrent(mode, myGen) and modeToggle.Value
+                and (getCurrentGamemodeId() ~= "dungeon" or mode == "dungeon")
                 and (mode ~= "tower" or (towerFightOwner ~= nil and towerFightOwner()))
                 and (mode ~= "defense" or (defenseFightOwner ~= nil and defenseFightOwner()))
+                and (mode ~= "dungeon" or (dungeonFightOwner ~= nil and dungeonFightOwner()))
         end
         local function ownsCombatAction()
             return ownsCombatMovement() and (not Hub.farmBossMovementAllowed or Hub.farmBossMovementAllowed(mode, myGen))
@@ -21108,6 +22337,7 @@ startCombatLoop = function(mode)
                 and (mode ~= "defense" or isEcsEnemyAliveInCurrentWorld(currentTarget))
                 and (mode ~= "defense" or not Hub.isDefenseTargetAllowed or Hub.isDefenseTargetAllowed(currentTarget))
                 and (mode ~= "defense" or ownsCombatMovement())
+                and (mode ~= "dungeon" or (isEcsEnemyAliveInCurrentWorld(currentTarget) and Hub.isDungeonTargetAllowed(currentTarget) and ownsCombatMovement()))
         end
 
         while isCurrentHubSessionAlive() and CombatState.activeMode == mode and CombatState.generation == myGen do
@@ -21115,7 +22345,15 @@ startCombatLoop = function(mode)
             local now = CombatState.lastTickAt
             local inStageNow = isInStageInstance()
             local inRaidNow = isInRaidInstance()
-            local inAnyInstance = inStageNow or inRaidNow
+            local dungeonNow = getCurrentGamemodeId() == "dungeon"
+            local inAnyInstance = inStageNow or inRaidNow or dungeonNow
+            if dungeonNow and mode ~= "dungeon" then
+                currentTarget, lastEngagedPackId = nil, nil
+                CombatState.selectedEntity, CombatState.selectedPackSource = nil, nil
+                setParagraphText(statusParagraph, "Dungeon instance active; waiting for this mode's overworld context.")
+                task.wait(0.25)
+                continue
+            end
             local raidStalled = false
             if Hub.maintainFarmBossDetour then Hub.maintainFarmBossDetour() end
             if Hub.bossFarmTravelBlocked and Hub.bossFarmTravelBlocked(mode, myGen) then
@@ -21144,6 +22382,19 @@ startCombatLoop = function(mode)
                 CombatState.selectedEntity, CombatState.selectedPackSource = nil, nil
                 task.wait(0.25)
                 continue
+            end
+
+            if mode == "dungeon" then
+                dungeonFightOwner = nil
+                local ready = Hub.tickDungeonFlow and Hub.tickDungeonFlow(mode, myGen) == true
+                if not Hub.isCombatRunCurrent(mode, myGen) or not modeToggle.Value then break end
+                if ready and Hub.captureDungeonFightOwner then dungeonFightOwner = Hub.captureDungeonFightOwner(myGen) end
+                if not ownsCombatMovement() then
+                    currentTarget, lastEngagedPackId = nil, nil
+                    CombatState.selectedEntity, CombatState.selectedPackSource = nil, nil
+                    task.wait(0.25)
+                    continue
+                end
             end
 
             if mode == "defense" then
@@ -21502,7 +22753,9 @@ startCombatLoop = function(mode)
             else
                 -- Reavalia a prioridade a cada tick para garantir que troque imediatamente para Lacaios/Boss/Menor HP/Brilhante!
                 local bestCandidate
-                if mode == "farm" and Hub.pickFarmEnemy then
+                if mode == "dungeon" and Hub.pickDungeonEnemy then
+                    bestCandidate = Hub.pickDungeonEnemy(skipImmune, skipShielded, lastEngagedPackId)
+                elseif mode == "farm" and Hub.pickFarmEnemy then
                     bestCandidate = Hub.pickFarmEnemy(targetFilter, priorityMode, skipImmune, skipShielded, lastEngagedPackId)
                 else bestCandidate = findNextEnemy(targetFilter, priorityMode, skipImmune, skipShielded, lastEngagedPackId) end
                 if bestCandidate ~= nil then
@@ -21516,6 +22769,7 @@ startCombatLoop = function(mode)
                 end
             end
 
+            if mode == "dungeon" and not Hub.isDungeonTargetAllowed(currentTarget) then currentTarget = nil end
             if mode == "raid" then Hub.observeRaidProgress(raidProgress, currentTarget, now) end
 
             if mode == "raid" and inAnyInstance and currentTarget and Hub.gateRaidFarmingTeam and Hub.raidFarmingTeamRequired and Hub.raidFarmingTeamRequired() then
@@ -21551,10 +22805,10 @@ startCombatLoop = function(mode)
                         return ownsCombatAction() and not regenState.retreat
                     end)
                 end
-                if enemyPos and not customPositioned then
+                if enemyPos and not customPositioned and not (mode == "dungeon" and UI.SafeFarmToggle and UI.SafeFarmToggle.Value) then
                     local root = getCharacterRoot()
                     if root and (root.Position - enemyPos).Magnitude > Config.ReTeleportDistance and ownsCombatAction() then
-                        local moved = teleportCharacterTo(enemyPos + Config.AttackOffset, enemyPos, ownsCombatAction, mode == "farm")
+                        local moved = teleportCharacterTo(enemyPos + Config.AttackOffset, enemyPos, function() return ownsCombatAction() and (mode ~= "dungeon" or not (UI.SafeFarmToggle and UI.SafeFarmToggle.Value)) end, mode == "farm" or mode == "dungeon")
                         if not ownsCombatMovement() then break end
                         if not moved then
                             task.wait(Config.LoopDelay)
@@ -21627,7 +22881,8 @@ startCombatLoop = function(mode)
                 )
                 if not ownsCombatMovement() then break end
                 if mode == "defense" and Hub.decorateDefenseCombatStatus then statusLine = Hub.decorateDefenseCombatStatus(statusLine,myGen) end
-                setParagraphText(statusParagraph, statusLine)
+                if mode == "dungeon" and Hub.renderDungeonStatus then Hub.renderDungeonStatus(statusLine)
+                else setParagraphText(statusParagraph, statusLine) end
             else
                 if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition() end
                 lastEngagedPackId = nil
@@ -21656,6 +22911,8 @@ startCombatLoop = function(mode)
                     end
                 elseif mode == "boss" then
                     noTargetMsg = L("Aguardando spawn do Boss na arena...", "Waiting for Boss to spawn in arena...")
+                elseif mode == "dungeon" then
+                    noTargetMsg = "Waiting for eligible enemies in the current Dungeon room..."
                 elseif mode == "defense" then
                     noTargetMsg = "Waiting for eligible Defense enemies..."
                 elseif raidProgress.status == "no actionable target" then
@@ -21665,7 +22922,8 @@ startCombatLoop = function(mode)
                 end
                 if not ownsCombatMovement() then break end
                 if mode == "defense" and Hub.decorateDefenseCombatStatus then noTargetMsg = Hub.decorateDefenseCombatStatus(noTargetMsg,myGen) end
-                setParagraphText(statusParagraph, noTargetMsg)
+                if mode == "dungeon" and Hub.renderDungeonStatus then Hub.renderDungeonStatus(noTargetMsg)
+                else setParagraphText(statusParagraph, noTargetMsg) end
             end
 
             if raidStalled and Hub.isCombatRunCurrent(mode, myGen) then
@@ -21686,7 +22944,9 @@ end
 Hub.superviseCombatWorker = function()
     if not Runtime.alive or Hub.isInitializingPreferences or Hub.applyingPreferences or CombatState.intentionalStop then return false end
     local desiredMode = nil
-    if UI.AutoDefenseToggle and UI.AutoDefenseToggle.Value then
+    if UI.AutoDungeonToggle and UI.AutoDungeonToggle.Value then
+        desiredMode = "dungeon"
+    elseif UI.AutoDefenseToggle and UI.AutoDefenseToggle.Value then
         desiredMode = "defense"
     elseif UI.AutoTowerToggle and UI.AutoTowerToggle.Value then
         desiredMode = "tower"
@@ -21701,7 +22961,8 @@ Hub.superviseCombatWorker = function()
 
     local generation, activeMode, worker = CombatState.generation, CombatState.activeMode, CombatState.worker
     local function stillOwnsRecovery()
-        local currentMode = (UI.AutoDefenseToggle and UI.AutoDefenseToggle.Value and "defense")
+        local currentMode = (UI.AutoDungeonToggle and UI.AutoDungeonToggle.Value and "dungeon")
+            or (UI.AutoDefenseToggle and UI.AutoDefenseToggle.Value and "defense")
             or (UI.AutoTowerToggle and UI.AutoTowerToggle.Value and "tower")
             or (UI.AutoRaidToggle and UI.AutoRaidToggle.Value and "raid")
             or (UI.AutoBossToggle and UI.AutoBossToggle.Value and "boss")
@@ -21753,6 +23014,7 @@ Hub.superviseCombatWorker = function()
         raid = UI.raidStatusParagraph,
         tower = UI.towerStatusParagraph,
         defense = UI.defenseStatusParagraph,
+        dungeon = UI.dungeonStatusParagraph,
     })[desiredMode]
     setParagraphText(statusParagraph, L("Recuperando motor de combate...", "Recovering combat worker..."))
     startCombatLoop(desiredMode)
@@ -21881,6 +23143,21 @@ if UI.AutoDefenseToggle then UI.AutoDefenseToggle:OnChanged(function()
     end
 end) end
 
+if UI.AutoDungeonToggle then UI.AutoDungeonToggle:OnChanged(function()
+    if Hub.isInitializingPreferences and not Hub.applyingPreferences then return end
+    if UI.AutoDungeonToggle.Value then
+        if Hub.Dungeon then
+            Hub.Dungeon.stoppedStatus = nil
+            if not Hub.restoringAutomationToggles and not Hub.applyingPreferences and not Hub.restoringAutomaticSettings
+                and not Hub.isInitializingPreferences then Hub.Dungeon.resetCycle() end
+        end
+        startCombatLoop("dungeon")
+    else
+        stopCombatMode("dungeon")
+        setParagraphText(UI.dungeonStatusParagraph, (Hub.Dungeon and Hub.Dungeon.stoppedStatus) or "Auto Dungeon paused.")
+    end
+end) end
+
 for _, dropdown in ipairs({ UI.SelectedEnemiesDropdown, UI.TargetPriorityDropdown, UI.RaidPriorityDropdown }) do
     dropdown:OnChanged(function() Hub.savePersistentTogglesState() end)
 end
@@ -22003,13 +23280,13 @@ task.spawn(function()
             pcall(claimWorldDropsIfAny)
         end
 
-        if CombatState.activeMode ~= "tower" and not standaloneRegen.retreat and CombatState.activeMode ~= "defense" and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and not (Hub.raidTeamWantsHoldAttack and Hub.raidTeamWantsHoldAttack()) and (UI.AlwaysAutoAttackToggle and UI.AlwaysAutoAttackToggle.Value) and (now - lastAutoAttackSync) >= Config.AutoAttackSyncInterval then
+        if CombatState.activeMode ~= "tower" and not standaloneRegen.retreat and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon" and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and not (Hub.raidTeamWantsHoldAttack and Hub.raidTeamWantsHoldAttack()) and (UI.AlwaysAutoAttackToggle and UI.AlwaysAutoAttackToggle.Value) and (now - lastAutoAttackSync) >= Config.AutoAttackSyncInterval then
             lastAutoAttackSync = now
             local aa = getNetworkRemote(Config.Remotes.SetAutoAttack)
             if aa and aa:IsA("RemoteEvent") then
                 pcall(function()
                     local fire = aa.FireServer
-                    if CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and not (Hub.raidTeamWantsHoldAttack and Hub.raidTeamWantsHoldAttack()) then fire(aa, true) end
+                    if CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon" and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and not (Hub.raidTeamWantsHoldAttack and Hub.raidTeamWantsHoldAttack()) then fire(aa, true) end
                 end)
             end
             if UI.OpClientPassUnlockToggle and UI.OpClientPassUnlockToggle.Value then
@@ -22024,7 +23301,7 @@ task.spawn(function()
         end
 
         if not standaloneEnterBusy and CombatState.activeMode == nil and (now - lastStandaloneEnterTry) >= 1.8 then
-            if UI.AutoEnterBossGateToggle and UI.AutoEnterBossGateToggle.Value and not isInStageInstance() and not isInRaidInstance() then
+            if UI.AutoEnterBossGateToggle and UI.AutoEnterBossGateToggle.Value and (getCurrentGamemodeId() == "overworld" or getCurrentGamemodeId() == "lobby") and not isInStageInstance() and not isInRaidInstance() then
                 lastStandaloneEnterTry = now
                 standaloneEnterBusy = true
                 local entryGeneration = CombatState.generation
@@ -22037,7 +23314,7 @@ task.spawn(function()
                         setParagraphText(UI.bossStatusParagraph, tostring(ok and msg or _))
                     end
                 end)
-            elseif UI.AutoEnterRaidToggle and UI.AutoEnterRaidToggle.Value and not isInRaidInstance() and not isInStageInstance() then
+            elseif UI.AutoEnterRaidToggle and UI.AutoEnterRaidToggle.Value and (getCurrentGamemodeId() == "overworld" or getCurrentGamemodeId() == "lobby") and not isInRaidInstance() and not isInStageInstance() then
                 lastStandaloneEnterTry = now
                 standaloneEnterBusy = true
                 local entryGeneration = CombatState.generation
