@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Events v1. Run this complete bundle.
+-- Cosmic Hub v7.8.16 Events Presents v1. Run this complete bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_events_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_events_presents_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -8176,6 +8176,7 @@ Hub.farmPresentsEnabled = function()
     return UI.AutoFarmToggle and UI.AutoFarmToggle.Value == true
         and UI.AutoFarmPresentsToggle and UI.AutoFarmPresentsToggle.Value == true
         and getCurrentGamemodeId() == "overworld"
+        and (not Hub.Presents or not Hub.Presents.localAllowed or Hub.Presents.localAllowed())
 end
 
 Hub.findFarmPresent = function(skipImmune, skipShielded)
@@ -12226,6 +12227,7 @@ Hub.buildFarmTab = function()
 
     local function refreshEnemyDropdown(pruneMissing)
         if Hub.Events and Hub.Events.blocking() then return end
+        if Hub.Presents and Hub.Presents.active() then return end
         if Hub.bossFarmExcursion then return end
         if Hub.bossFarmPreserveWorld then
             if getCurrentOverworldWorldId() ~= Hub.bossFarmPreserveWorld then return end
@@ -12296,7 +12298,7 @@ Hub.buildFarmTab = function()
         task.delay(1.5, function()
             local curMapId = getCurrentMapId()
             local currentWorldId = getCurrentOverworldWorldId()
-            if (Hub.Events and Hub.Events.blocking()) or Hub.bossFarmExcursion or (Hub.bossFarmPreserveWorld and currentWorldId ~= Hub.bossFarmPreserveWorld) then return end
+            if (Hub.Events and Hub.Events.blocking()) or (Hub.Presents and Hub.Presents.active()) or Hub.bossFarmExcursion or (Hub.bossFarmPreserveWorld and currentWorldId ~= Hub.bossFarmPreserveWorld) then return end
             local changed = (curMapId ~= nil and lastEnemyMapId ~= nil and curMapId ~= lastEnemyMapId)
                 or (currentWorldId ~= nil and lastEnemyWorldId ~= nil and currentWorldId ~= lastEnemyWorldId)
             -- Startup replication and temporary nil metadata are not world changes.
@@ -12312,7 +12314,7 @@ Hub.buildFarmTab = function()
             task.wait(2.0)
             if not isCurrentHubSessionAlive() then break end
             local curWorldId = getCurrentOverworldWorldId()
-            if (Hub.Events and Hub.Events.blocking()) or Hub.bossFarmExcursion or (Hub.bossFarmPreserveWorld and curWorldId ~= Hub.bossFarmPreserveWorld) then continue end
+            if (Hub.Events and Hub.Events.blocking()) or (Hub.Presents and Hub.Presents.active()) or Hub.bossFarmExcursion or (Hub.bossFarmPreserveWorld and curWorldId ~= Hub.bossFarmPreserveWorld) then continue end
             if curWorldId ~= nil and curWorldId ~= lastEnemyWorldId then
                 local changed = lastEnemyWorldId ~= nil
                 lastEnemyWorldId = curWorldId
@@ -12368,8 +12370,8 @@ Hub.buildFarmTab = function()
     })
     UI.AutoFarmPresentsToggle = addHubControl(Tabs.Main, "AddToggle", "AutoFarmPresents", {
         Title = T("Farm Automático de Presentes", "Auto Farm Presents"),
-        Description = T("Com Auto Farm ligado, prioriza presentes no mundo atual.",
-            "While Auto Farm is on, prioritize gifts in the current world."),
+        Description = T("Segue mundos com presentes anunciados e retorna ao local de farm.",
+            "Follow announced present worlds, collect gifts, then return to your farming spot."),
         Default = false,
     })
     UI.AutoFarmToggle = addHubControl(Tabs.Main, "AddToggle", "Auto Click", {
@@ -13406,7 +13408,7 @@ local function forceUnlockClientPasses()
     if (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon") and aa and aa:IsA("RemoteEvent") then
         pcall(function()
             local fire = aa.FireServer
-            if (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon") and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon") and (not Hub.Events or Hub.Events.actionAllowed()) then fire(aa, true) end
+            if (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon") and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.Presents and Hub.Presents.active()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon") and (not Hub.Events or Hub.Events.actionAllowed()) then fire(aa, true) end
         end)
     end
     return #passKeys, fired
@@ -22651,7 +22653,8 @@ function V.validate(raw,userId)
   if e.kind=='city'and e.targetArea~='champion_city'or e.kind=='enter_yeti'and(e.targetArea~='hub_boss_arena'or j.event.kind~='yeti')then return nil end
   if(e.kind=='storm_world'or e.kind=='home_world')and not text(e.targetArea)then return nil end
   if e.kind=='chest'and(not text(e.chestId,512)or not cancelled and j.phase~='settling')then return nil end
-  if(e.kind=='leave'or e.kind=='enter_yeti'or e.kind=='storm_world')and not cancelled and j.phase~='departing'then return nil end
+  local stormResume=e.kind=='storm_world'and j.phase=='event'and j.event.kind=='storm'and e.stormId==raw.stormId and e.targetArea==raw.stormWorld
+  if(e.kind=='leave'or e.kind=='enter_yeti'or e.kind=='storm_world')and not cancelled and j.phase~='departing'and not stormResume then return nil end
   if e.kind=='leave'and(e.runId~=j.origin.runId or e.mode~=j.origin.mode)then return nil end
   if(e.kind=='home_world'or e.kind=='home_move'or e.kind=='resume_mode')and not cancelled and j.phase~='returning'then return nil end
   if e.kind=='resume_mode'and j.resumeMode=='none'then return nil end
@@ -23068,6 +23071,7 @@ return function(E)
   end
  end
  function C.blocking()
+  if call(E.presentPending)==true then return true end
   if state.reconciling or state.claiming or state.uncertain then return true end
   local b=state.body
   return b~=nil and b.journal~=false and(not terminal(b.journal)or b.effect~=false)
@@ -23126,7 +23130,7 @@ return function(E)
   b.effect=false
   if not b.cancelRequested then
    if e.kind=='storm_world'then b.stormId=e.stormId;b.stormWorld=e.targetArea end
-   if e.kind=='enter_yeti'or e.kind=='storm_world'then b.journal=ack(b.journal,'event_arrived')
+   if e.kind=='enter_yeti'or e.kind=='storm_world'and b.journal.phase=='departing'then b.journal=ack(b.journal,'event_arrived')
    elseif e.kind=='resume_mode'then b.journal=ack(b.journal,'origin_restored')end
   end
   if not b.journal then return false end
@@ -23153,6 +23157,7 @@ return function(E)
   return true
  end
  local function cancel()
+  call(E.cancelPresents)
   local b=copy();if not b or b.journal==false then return end
   if not b.cancelRequested then
    call(E.abort,b.effect)
@@ -23240,6 +23245,7 @@ return function(E)
   if type(o)~='table'or o.ready~=true then status('Waiting for confirmed player and game readiness.');return end
   local deadline=Policy.observedDeadline(o,j.event)
   if deadline and b.eventEndsAt~=deadline then local next=copy();next.eventEndsAt=deadline;commit(next);return end
+  if call(E.presentPass,o,j,C.owner())==true then return end
   if j.phase=='reserved'then
    if call(E.actionsReleased,o)~=true then status('Waiting for the previous automation request to settle.');return end
    advance('departure_requested');return
@@ -23256,6 +23262,9 @@ return function(E)
    else status('Waiting for native event admission and destination.')end
    return
   elseif j.phase=='event'then
+   if j.event.kind=='storm'and Policy.entryAllowed(o,j.event)==true and o.storm.event and o.area~=o.storm.event.worldId then
+    if call(E.actionsReleased,o)==true then effect('storm_world',o,{targetArea=o.storm.event.worldId,stormId=o.storm.event.id})end;return
+   end
    if j.event.kind=='storm'and Policy.stormComplete(o,j.event,b.stormId,b.stormWorld)then
     advance('event_complete',{outcome='victory',goldenConfirmed=true});return
    end
@@ -23327,7 +23336,7 @@ return function(E)
  function N.begin(e,owner,o)
   if type(e)~='table'or type(owner)~='function'or owner()~=true or type(o)~='table'or o.ready~=true or o.userId~=E.userId then return{state='unsent'}end
   if e.kind=='boss_visit'or e.kind=='resume_mode'or e.kind=='home_move'then return call(E.delegatedBegin,e,owner,o)or{state='unknown'}end
-  local j={state='pending',attempted=false,cancelled=false};jobs[e.id]=j
+  local j={state='pending',attempted=false,cancelled=false,inFlight=false};jobs[e.id]=j
   local service,source,name,method
   if e.kind=='leave'then name='Client.services.ClientTeleportTransitionService';method='Depart'
   elseif e.kind~='chest'then name='Client.services.ClientOverworldTravelService';method='Trip'end
@@ -23352,8 +23361,9 @@ return function(E)
    if not current(covered)then if not j.attempted then j.state='unsent'end;return nil end
    local remote=call(E.remote,remoteName)
    if remote==nil or call(E.remoteCurrent,remoteName,remote)~=true or not current(covered)then j.state='unsent';return nil end
-   j.attempted=true;j.state='unknown'
+   j.attempted=true;j.state='unknown';j.inFlight=true
    local returned=table.pack(pcall(function()if invoke then return remote:InvokeServer(table.unpack(args))else return remote:FireServer(table.unpack(args))end end))
+   j.inFlight=false
    if returned[1]then j.state='sent';return table.unpack(returned,2,returned.n)end
    return nil,'Event request could not be confirmed.'
   end
@@ -23606,7 +23616,7 @@ end
   local selected={mode=m,automation={}}
   for modeName,control in pairs(modeControls)do local on=enabled(UI[control]);if type(on)~='boolean'then return nil end;selected.automation[modeName]=on end
   local prefixes={raid='Raid',defense='Defense',tower='Tower',boss='Boss',dungeon='Dungeon'}
-  local farmIds={SelectedEnemies=true,FarmPreferredEnemy=true,FarmAttackEverything=true,AutoFarmPresents=true}
+  local farmIds={SelectedEnemies=true,FarmPreferredEnemy=true,FarmAttackEverything=true}
   for id,row in pairs(all)do
    local prefix=prefixes[m]
    local bound=m=='farm'and farmIds[id]or prefix and id:sub(1,#prefix)==prefix and not id:find('Priority',1,true)and not id:find('Boon',1,true)
@@ -23622,6 +23632,8 @@ end
  local function origin(o)
   if not o or not o.ready then return nil end
   if o.mode=='overworld'and o.area and o.position then
+   local giftHome=Hub.Presents and Hub.Presents.home()
+   if giftHome then return{mode='overworld',world=giftHome.world,position=giftHome.position}end
    local flow=Hub.bossFarmExcursion
    if flow and flow.departureCaptured==true and flow.home and text(flow.home.worldId)and finite(flow.home.x)and finite(flow.home.y)and finite(flow.home.z)then
     return{mode='overworld',world=flow.home.worldId,position={x=flow.home.x,y=flow.home.y,z=flow.home.z}}
@@ -23633,6 +23645,7 @@ end
   end
  end
  local function actionsReleased(o)
+  if Hub.Presents and Hub.Presents.pendingNative() then return false end
   if next(Hub.pendingActions or{})or Hub.raidDowntimeJob or Hub.raidJoinTransaction then return false end
   local d=Hub.Dungeon;if d and next(d.activeCalls or{})then return false end
   return o and o.ready==true and o.native and o.native.departureActive==false and o.native.travelBusy==false
@@ -23649,6 +23662,7 @@ end
   return pcall(function()if owner()and rawRemote(Config.Remotes.SetAutoAttack)==remote then remote:FireServer(false)else error('retired')end end)
  end
  local function stopBossPass()
+  if F.stopPresentPass then F.stopPresentPass()end
   F.bossActive=false
   if Hub.raidDowntimeJob then return false end
   local lease=Hub.bossWatchLease;local flow=Hub.bossFarmExcursion
@@ -23769,6 +23783,337 @@ end
    if type(e)~='table'then return end
    if e.kind=='boss_visit'then stopBossPass()elseif e.kind=='resume_mode'then F.resumeMode=nil end
   end})
+-- BEGIN ANNOUNCED PRESENT DETOUR
+ local newPresentObserver=(function()
+-- Same Standing state used by the game's native travel gift badges.
+return function(E)
+ local O={}
+ local function text(s)return type(s)=='string'and #s>0 and #s<=256 end
+ local function drop(v)return text(v)or type(v)=='number'and v==v and v>-math.huge and v<math.huge end
+ function O.read()
+  local out={known=false,worlds={},unlocked={}};local modules,sources={},{}
+  for _,name in ipairs({'Packages.Fusion','Client.services.ClientDataService','Client.services.ClientChristmasGiftState','Config.OverworldMode'})do
+   local ok,value,source=pcall(E.module,name)
+   if not ok or type(value)~='table'or source==nil then return out,sources end
+   modules[name]=value;sources[name]=source
+  end
+  local fusion=modules['Packages.Fusion'];if type(fusion.peek)~='function'then return out,sources end
+  local function peek(state)if state==nil then return nil,false end;local ok,v=pcall(fusion.peek,state);return v,ok end
+  local data=modules['Client.services.ClientDataService'].Fusion
+  if type(data)~='table'then return out,sources end
+  local raw,rawKnown=peek(data.ChristmasGifts)
+  if not rawKnown or type(raw)~='table'then return out,sources end
+  local standing,known=peek(modules['Client.services.ClientChristmasGiftState'].Standing)
+  if not known then return out,sources end
+  if standing~=nil then
+   if type(standing)~='table'or not drop(standing.drop)or type(standing.unclaimed)~='table'then return out,sources end
+   local cfg=modules['Config.OverworldMode'];if type(cfg.getWorld)~='function'then return out,sources end
+   local cleared,clearKnown=peek(data.ClearedBosses)
+   local count=0
+   for world in pairs(standing.unclaimed)do
+    count+=1;if count>128 or not text(world)then return out,sources end
+    local ok,row=pcall(cfg.getWorld,world)
+    if not ok or type(row)~='table'or row.id~=world then return out,sources end
+    out.worlds[world]=true
+    if clearKnown and type(cleared)=='table'and type(cfg.isWorldUnlocked)=='function'then
+     local checked,unlocked=pcall(cfg.isWorldUnlocked,cleared,world)
+     if checked and unlocked==true then out.unlocked[world]=true end
+    end
+   end
+   out.drop=standing.drop
+  end
+  for name,source in pairs(sources)do local ok,current=pcall(E.moduleCurrent,name,source);if not ok or current~=true then return out,sources end end
+  out.known=true;return out,sources
+ end
+ return O
+end
+
+ end)()
+ local newPresent=(function()
+-- One overworld farming detour. Native unclaimed state is not a payment receipt.
+return function(E)
+ local P={};local session;local retired={};local serial=0;local attemptedDrop;local attempted={}
+ local function copyHome(h)return h and{world=h.world,position={x=h.position.x,y=h.position.y,z=h.position.z}}end
+ local function observe(g,channel)return E.observe(g,channel)end
+ local function bindings(o,s)
+  for key,value in pairs(s.sources)do if not o.giftSources or o.giftSources[key]~=value then return false end end
+  return true
+ end
+ local function facts(o,s)
+  return o and o.current==true and o.mode=='overworld'and o.character==s.character and o.root==s.root
+   and o.key==s.key and bindings(o,s)
+ end
+ local function worldCurrent(o,s)
+  if s.effect then return o.area==s.from or o.area==s.effect.targetArea end
+  return o.area==s.world
+ end
+ local function owner(s)
+  return function()
+   if session~=s or s.cancelled then return false end
+   local o=observe(s.generation,s.channel)
+   return facts(o,s)and o.ready==true and o.event~=true and worldCurrent(o,s)
+  end
+ end
+ local function status(s,message)s.message=message;E.status(message)end
+ local function cancel(reason)
+  local s=session;if not s then return end
+  s.cancelled=true
+  if s.effect then E.native.abort(s.effect);retired[#retired+1]=s.job end
+  session=nil
+  if reason~='event'then E.release(reason=='done'and copyHome(s.home)or nil)end
+ end
+ function P.pendingNative()
+  if session and session.job and session.job.inFlight==true then return true end
+  if #retired>0 then return true end
+  return false
+ end
+ function P.maintain()
+  for i=#retired,1,-1 do if(not retired[i]or retired[i].inFlight~=true)and(not E.transportBusy or E.transportBusy()==false)then table.remove(retired,i)end end
+  local s=session;if not s then return end
+  local o=observe(s.generation,s.channel)
+  -- Event admission first captures home, then explicitly suspends this detour.
+  if o and o.event==true and s.channel~='event'then return end
+  if not o or o.current~=true or o.character~=s.character or o.root~=s.root
+   or o.key~=nil and o.key~=s.key or not bindings(o,s)or o.ready==true and not worldCurrent(o,s)then cancel('changed')end
+ end
+ function P.active()return session~=nil end
+ function P.channel()return session and session.channel end
+ function P.home()
+  local s=session;if not s then return nil end
+  local o=observe(s.generation,s.channel)
+  if o and o.character==s.character and o.root==s.root and o.key==s.key and bindings(o,s)then return copyHome(s.home)end
+ end
+ function P.suspend()cancel('event')end
+ function P.targetAllowed(isGift)
+  local s=session;if not s then return true end
+  if s.phase~='fight'or isGift~=true or not owner(s)()then return false end
+  local o=observe(s.generation,s.channel);local g=o and o.gifts
+  return o and o.forceReturn~=true and o.clear==true and g and g.known==true and g.drop==s.drop and g.worlds[s.world]==true and owner(s)()
+ end
+ local function candidates(o)
+  local g=o.gifts;local worlds={}
+  if not g or g.known~=true or g.drop==nil then return worlds end
+  for world in pairs(g.worlds)do if g.unlocked[world]==true and not attempted[world]then worlds[#worlds+1]=world end end
+  table.sort(worlds)
+  local current=table.find(worlds,o.area);if current then table.remove(worlds,current);table.insert(worlds,1,o.area)end
+  return worlds
+ end
+ local function launch(s,o,world,returning)
+  if not owner(s)()or o.clear~=true or not E.pause(owner(s))then return true end
+  serial+=1;s.from=o.area;s.world=o.area;s.returning=returning
+  s.effect={id='presents:'..serial,kind='home_world',targetArea=world,fromArea=o.area,at=o.now}
+  local function requestOwner()
+   if not owner(s)()then return false end
+   if returning then return true end
+   local fresh=observe(s.generation,s.channel);local g=fresh and fresh.gifts
+   return fresh and fresh.forceReturn~=true and g and g.known==true and g.drop==s.drop and g.worlds[world]==true and g.unlocked[world]==true
+  end
+  s.phase='travel';s.job=E.native.begin(s.effect,requestOwner,o.nativeObservation or o)
+  status(s,returning and'Returning to the original farming world.'or'Travelling to announced presents: '..world..'.')
+  return true
+ end
+ local function choose(s,o)
+  local worlds=candidates(o)
+  if #worlds==0 then
+   if o.area~=s.home.world then return launch(s,o,s.home.world,true)end
+   s.world=o.area;s.phase='home'
+  else
+   local world=worlds[1]
+   if o.area~=world then return launch(s,o,world,false)end
+   s.world=world;s.phase='fight';s.since=o.now
+  end
+  return nil
+ end
+ function P.tick(generation,channel)
+  P.maintain()
+  local o=observe(generation,channel)
+  if not o or o.current~=true or o.mode~='overworld'or o.event==true then return session~=nil or P.pendingNative()end
+  local g=o.gifts
+  if not session then
+   if o.ready~=true or o.clear~=true or o.key==nil or P.pendingNative()or not g or g.known~=true or g.drop==nil then return false end
+   if attemptedDrop~=g.drop then attemptedDrop=g.drop;attempted={}end
+   if #candidates(o)==0 then return false end
+   local home=E.home(generation,o,channel);if not home then return false end
+   session={generation=generation,channel=channel or'farm',key=o.key,character=o.character,root=o.root,home=copyHome(home),drop=g.drop,
+    phase='choose',world=o.area,sources=table.clone(o.giftSources or{})}
+  end
+  local s=session;local own=owner(s)
+  if not own()then return true end
+  if o.clear~=true then E.pause(own);E.rewardClear(own);return true end
+  if s.phase=='travel'then
+   if E.native.receipt(s.effect,o.nativeObservation or o)==true and s.job and s.job.inFlight~=true then
+    s.world=s.effect.targetArea;s.effect=nil;s.job=nil;s.phase=s.returning and'home'or'fight';s.since=o.now
+   elseif s.job and s.job.state=='unsent'and s.job.inFlight~=true then
+    s.retryAt=s.retryAt or o.now+2
+    if o.now>=s.retryAt then s.effect=nil;s.job=nil;s.phase=s.returning and'return'or'choose';s.retryAt=nil else return true end
+   else return true end
+  end
+  if s.phase=='home'then
+   if not E.pause(own)or not E.rewardClear(own)then return true end
+   status(s,'Restoring the original farming spot.')
+   if E.moveHome(copyHome(s.home),own)==true and own()then cancel('done');return false end
+   return true
+  end
+  if s.phase=='return'then
+   if o.area==s.home.world then s.phase='home';return true end
+   return launch(s,o,s.home.world,true)
+  end
+  if o.forceReturn==true then
+   E.pause(own);if not E.rewardClear(own)then return true end
+   s.phase='return';if o.area~=s.home.world then return launch(s,o,s.home.world,true)end;s.phase='home';return true
+  end
+  if not g or g.known~=true then E.pause(own);status(s,'Waiting for confirmed present progress; unknown is not collected.');return true end
+  if g.drop~=s.drop then
+   E.pause(own)
+   if not E.rewardClear(own)then return true end
+   s.phase='return';if o.area~=s.home.world then return launch(s,o,s.home.world,true)end;s.phase='home';return true
+  end
+  if s.phase=='choose'then local held=choose(s,o);if held~=nil then return held end end
+  if s.phase=='home'then return true end
+  if s.phase=='fight'then
+   if g.worlds[s.world]~=true then
+    E.pause(own);if not E.rewardClear(own)then return true end
+    attempted[s.world]=true;s.phase='choose';local held=choose(s,o);return held~=nil and held or true
+   end
+   if E.hasGift()then status(s,'Collecting announced presents in '..s.world..'.');return false end
+   E.pause(own)
+   if o.now-s.since>=45 then
+    attempted[s.world]=true;s.phase='choose';choose(s,o)
+    status(s,'Present target unconfirmed after 45 seconds; preserving native progress and returning or checking the next world.')
+    return true
+   end
+   status(s,'Approaching announced presents; waiting for a current-world gift.')
+   E.approach(s.world,own)
+  end
+  return true
+ end
+ return P
+end
+
+ end)()
+ local giftObserver=newPresentObserver({module=module,moduleCurrent=moduleCurrent})
+ local presentEventScope
+ local function presentEnemy(ent)return ent~=nil and isEcsEnemyAliveInCurrentWorld(ent)and getEcsEnemyName(ent)==CHRISTMAS_GIFT_NAME end
+ local function presentTarget()
+  if presentEventScope then
+   local gift=findNextEnemy(nil,{'Nearest'},false,false,nil,CHRISTMAS_GIFT_NAME,presentEnemy)
+   return presentEnemy(gift)and gift or nil
+  end
+  local gift=Hub.findFarmPresent(false,false);return gift~=nil and Hub.isFarmPresentCurrent(gift)and gift or nil
+ end
+ local function presentSnapshot(generation,channel)
+  local o=observe(false);local pref=settings();local gifts,sources=giftObserver.read()
+  local b=ownedBody();local scope=channel=='event'and presentEventScope
+  local eventCurrent=scope and b and b.journal~=false and b.intentId==scope.intentId and controller.owner()()
+   and(b.journal.phase=='boss_watch'and scope.kind=='post'or b.journal.phase=='event'and scope.kind=='storm'and b.journal.event.kind=='storm')
+  local forceReturn=scope and scope.kind=='storm'and(o.storm.known==true and o.storm.stage=='golden'
+   or o.storm.known==true and o.storm.event and o.now>=o.storm.event.endsAt)
+  local stormKnown=not scope or scope.kind~='storm'or o.storm.known==true and o.storm.event and o.storm.event.id==scope.stormId
+   and(o.storm.stage=='standing'or o.storm.stage=='golden'or forceReturn)
+  return{ready=o.ready,mode=o.mode,area=o.area,character=o.character,root=o.root,now=o.now or os.clock(),
+   current=alive()and enabled(UI.AutoFarmPresentsToggle)==true and(channel=='event'and eventCurrent==true
+    or channel~='event'and CombatState.activeMode=='farm'and CombatState.generation==generation and enabled(UI.AutoFarmToggle)==true and savedMode()=='farm'),
+   key=pref and(pref.key..(scope and':event:'..scope.intentId or'')),event=channel=='event'and eventCurrent~=true or channel~='event'and F.blocking(),
+   forceReturn=forceReturn,gifts=gifts,giftSources=sources,nativeObservation=o,
+   clear=o.native and o.native.departureActive==false and o.native.travelBusy==false and o.native.inputSuppressed==false
+    and o.native.windowKnown==true and o.native.window==nil and next(Hub.pendingActions or{})==nil
+    and not Hub.bossFarmExcursion and not Hub.raidDowntimeJob and not Hub.raidJoinTransaction and stormKnown==true}
+ end
+ local presentNative=newNative({gameId=game.GameId,userId=LocalPlayer.UserId,observe=function()return observe(false)end,
+  module=module,moduleCurrent=moduleCurrent,remote=rawRemote,remoteCurrent=function(n,r)return rawRemote(n)==r end,
+  spawn=Runtime.nativeTask.spawn,prepare=function(_,owner)
+   if not owner()or type(Hub.savePersistentTogglesState)~='function'or Hub.savePersistentTogglesState(presentEventScope and savedMode()or'farm')~=true or not owner()then return false end
+   local boot=Hub.sessionRecovery
+   return boot and type(boot.armContinuation)=='function'and boot:armContinuation()==true and owner()
+  end})
+ local nextPresentApproach=0
+ local function approachPresent(world,owner)
+  if os.clock()<nextPresentApproach or not owner()then return end
+  nextPresentApproach=os.clock()+2
+  local cfg=module('Config.OverworldMode');local ok,row=pcall(function()return cfg and cfg.getWorld(world)end)
+  local maps=workspace:FindFirstChild('Maps');local map=ok and row and text(row.mapId)and maps and maps:FindFirstChild(row.mapId)
+  if not map then return end
+  local tagged=collection:GetTagged('OverworldCampMarker');if #tagged>1024 then return end
+  for _,marker in ipairs(tagged)do
+   local function current()
+    return owner()and workspace:FindFirstChild('Maps')==maps and maps:FindFirstChild(row.mapId)==map
+     and marker:IsDescendantOf(map)and marker.Name=='christmas-gift (spawned)'
+     and marker:GetAttribute('CampId')=='christmas-gift'and marker:GetAttribute('CampStanding')==true
+   end
+   if current()then
+    local point
+    if marker:IsA('BasePart')then point=marker.Position elseif marker:IsA('Model')then point=marker:GetPivot().Position end
+    local root=getCharacterRoot()
+    if isFiniteVector3(point)and root and isFiniteVector3(root.Position)and(root.Position-point).Magnitude>8 and current()then
+     teleportCharacterTo(point+Vector3.new(0,4,0),nil,current,true)
+    end
+    return
+   end
+  end
+ end
+ Hub.Presents=newPresent({observe=presentSnapshot,native=presentNative,
+  home=function(generation,o,channel)
+   if channel=='event'then return presentEventScope and presentEventScope.home end
+   local h=Hub.getFarmBossHome('farm',generation);if not h then return nil end
+   local cfg=module('Config.OverworldMode');local ok,row=pcall(function()return cfg and(cfg.getWorld(h.worldId)or cfg.getWorldByMapId(h.worldId)or type(cfg.getArea)=='function'and cfg.getArea(h.worldId))end)
+   if not ok or not row or row.id~=o.area or not finite(h.x)or not finite(h.y)or not finite(h.z)then return nil end
+   return{world=row.id,position={x=h.x,y=h.y,z=h.z}}
+  end,pause=function(owner)
+   if not pause(owner)or not owner()then return false end
+   if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition()end
+   return owner()
+  end,
+  rewardClear=function(owner)
+   if not owner()or Hub.tickRewardContinue(owner)~=true or not owner()then return false end
+   local o=observe(false)
+   return o.ready==true and o.native.windowKnown==true and o.native.window==nil and o.native.inputSuppressed==false
+    and o.native.departureActive==false and o.native.travelBusy==false
+  end,
+  hasGift=function()return presentTarget()~=nil end,
+  approach=approachPresent,moveHome=function(h,owner)
+   if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition()end
+   return teleportCharacterTo(Vector3.new(h.position.x,h.position.y,h.position.z),nil,owner,true)
+  end,
+  transportBusy=function()local o=observe(false);return not(o.ready and o.native.travelBusy==false and o.native.departureActive==false)end,
+  release=function(home)
+   if home then Hub.bossFarmPreserveWorld=home.world else local o=observe(false);Hub.bossFarmPreserveWorld=o.ready and o.area or nil end
+  end,status=function(message)setParagraphText(presentEventScope and UI.eventStatusParagraph or UI.farmStatusParagraph,message)end})
+ function Hub.Presents.localAllowed()
+  local o=observe(false);local gifts=giftObserver.read()
+  -- Keep the existing local-only picker when spawn progress is unknown; never infer a claim.
+  return gifts.known~=true or o.ready and o.mode=='overworld'and gifts.drop~=nil and gifts.worlds[o.area]==true
+ end
+ function F.presentsActive()return Hub.Presents.active()and Hub.Presents.channel()=='event'end
+ function F.stopPresentPass()
+  if F.presentsActive()then Hub.Presents.suspend()end
+  presentEventScope=nil
+ end
+ function F.presentPass(o,j,owner)
+  if not F.presentsActive()then
+   presentEventScope=nil
+   if enabled(UI.AutoFarmPresentsToggle)~=true or Hub.Presents.active()or Hub.Presents.pendingNative()or not owner()or o.mode~='overworld'then return Hub.Presents.pendingNative()end
+   local kind
+   if j.phase=='boss_watch'and o.area=='champion_city'then kind='post'
+   elseif j.phase=='event'and j.event.kind=='storm'and o.storm.known and o.storm.stage=='standing'and o.storm.event
+    and o.storm.loaded==true and o.storm.reachable==true and o.area==o.storm.event.worldId and o.now<o.storm.event.endsAt then kind='storm'end
+   if not kind or not o.position then return false end
+   local b=ownedBody()
+   presentEventScope={kind=kind,intentId=b.intentId,stormId=o.storm.event and o.storm.event.id,
+    home={world=o.area,position={x=o.position.x,y=o.position.y,z=o.position.z}}}
+  end
+  F.run(owner,Hub.Presents.tick,0,'event')
+  if not F.presentsActive()then presentEventScope=nil end
+  return F.presentsActive()or Hub.Presents.pendingNative()
+ end
+ function F.presentAllowed(ent)return F.presentsActive()and Hub.Presents.targetAllowed(presentEnemy(ent))and controller.owner()()end
+ function F.presentPick(skipImmune,skipShielded,pack)
+  local gift=findNextEnemy(nil,{'Nearest'},skipImmune,skipShielded,pack,CHRISTMAS_GIFT_NAME,F.presentAllowed)
+  return F.presentAllowed(gift)and gift or nil
+ end
+ function F.presentFightOwner()return function()return F.presentsActive()and controller.owner()()and Hub.Presents.targetAllowed(true)end end
+ function F.presentPrepareFight()return F.presentFightOwner()()and presentTarget()~=nil end
+-- END ANNOUNCED PRESENT DETOUR
+
  local box=_G;if type(getgenv)=='function'then local ok,value=pcall(getgenv);if ok and type(value)=='table'then box=value end end
  local store=newStore({gameId=game.GameId,userId=LocalPlayer.UserId,box=box,validate=function(raw)return V.validate(raw,LocalPlayer.UserId)end,
   empty=function()return V.empty(LocalPlayer.UserId)end,isfile=isfile,readfile=readfile,writefile=writefile,
@@ -23778,6 +24123,7 @@ end
   settings=settings,enabled=switches,origin=origin,actionsReleased=actionsReleased,store=store,
   adoptRevision=function(revision,key)local current=settings();if current and current.key==key then prefRevision=revision end end,
   suspend=function(j,owner)
+   if Hub.Presents then Hub.Presents.suspend() end
    F.resumeMode=nil;for key,value in pairs(Hub.actionEpoch or{})do if finite(value)then Hub.actionEpoch[key]=value+1 end end
    F.run(cleanupOwner(),pause,cleanupOwner())
    if not Hub.raidDowntimeJob then
@@ -23786,6 +24132,7 @@ end
    end
   end,
   release=function()
+   F.stopPresentPass()
    F.resumeMode=nil;F.bossActive=false;bossDefinition=nil;F.proxy.Value=true
    local b=ownedBody();local j=b and b.journal
    if j and j~=false and j.phase=='done'and j.origin.mode=='overworld'then Hub.bossFarmPreserveWorld=j.origin.world
@@ -23797,21 +24144,26 @@ end
   rewardClear=function(o,owner)return F.run(owner,Hub.tickRewardContinue,owner)==true and o.native and o.native.windowKnown==true
    and o.native.window==nil and o.native.inputSuppressed==false and o.native.departureActive==false and o.native.travelBusy==false end,
   bossNext=bossNext,bossReleased=function()
+   if Hub.Presents and Hub.Presents.pendingNative()then return false end
    if not F.bossActive and Hub.bossWatchLease then stopBossPass()end
    local o=observe(false)
    return o.ready==true and o.native.departureActive==false and o.native.travelBusy==false and o.native.inputSuppressed==false
     and Hub.bossWatchLease==nil and Hub.bossFarmExcursion==nil and Hub.raidDowntimeJob==nil
   end,closeBossPass=stopBossPass,
+  presentPass=function(o,j,owner)return F.presentPass(o,j,owner)end,
+  presentPending=function()return Hub.Presents and Hub.Presents.pendingNative()end,cancelPresents=function()F.stopPresentPass()end,
   prepareResume=prepareResume,workerRestored=function(m)return savedMode()==m and CombatState.activeMode==m and CombatState.worker and coroutine.status(CombatState.worker)~='dead'end,
   modeRestored=function(j,o)return o.mode==j.origin.mode and o.runKnown==true and o.runId~=j.origin.runId and o.activityId==j.origin.activityId and o.resultStatus=='ongoing'end,
   status=function(message)setParagraphText(UI.eventStatusParagraph,message)end})
  F.controller=controller;F.policy=Policy
  function F.targetAllowed(ent)
+  if F.presentsActive()then return F.presentAllowed(ent)end
   if not controller.fighting()then return false end
   local b=ownedBody();local result=Policy.targets(observe(true),b.journal.event,enabled(UI.YetiMobsFirstToggle)==true)
   return result.known==true and result.ids[ent]==true and controller.owner()()==true
  end
  function F.pick(skipImmune,skipShielded,pack)
+  if F.presentsActive()then return F.presentPick(skipImmune,skipShielded,pack)end
   if not controller.fighting()then return nil end
   local owner=controller.owner();local b=ownedBody();local o=observe(true)
   local result=Policy.targets(o,b.journal.event,enabled(UI.YetiMobsFirstToggle)==true)
@@ -23820,6 +24172,7 @@ end
   return target~=nil and F.targetAllowed(target)and target or nil
  end
  function F.fightOwner()
+  if F.presentsActive()then return F.presentFightOwner()end
   local owner=controller.owner();return function()
    if not owner()or not controller.fighting()then return false end
    local o=observe(false)
@@ -23828,6 +24181,7 @@ end
   end
  end
  function F.prepareFight()
+  if F.presentsActive()then return F.presentPrepareFight()end
   if not F.fightOwner()()then return false end
   local b=ownedBody();local owner=controller.owner();local o=observe(true)
   local targets=Policy.targets(o,b.journal.event,enabled(UI.YetiMobsFirstToggle)==true)
@@ -24153,11 +24507,11 @@ startCombatLoop = function(mode)
         local retreatRemote = getNetworkRemote(Config.Remotes.RetreatUnits)
 
         if not Hub.isCombatRunCurrent(mode, myGen) or not (modeToggle and modeToggle.Value) then return end
-        if mode ~= "tower" and mode ~= "defense" and mode ~= "dungeon" and mode ~= "event" and not (Hub.bossFarmTravelBlocked and Hub.bossFarmTravelBlocked(mode, myGen)) and not (mode == "raid" and Hub.raidDowntimeBlocksRaid and Hub.raidDowntimeBlocksRaid()) and not (mode == "raid" and Hub.raidFarmingTeamRequired and Hub.raidFarmingTeamRequired() and not Hub.isRaidFarmingTeamConfirmedForAction()) and not (mode == "raid" and Hub.raidSecretChestHolding and Hub.raidSecretChestHolding()) and autoAttackRemote and autoAttackRemote:IsA("RemoteEvent") then
+        if mode ~= "tower" and mode ~= "defense" and mode ~= "dungeon" and mode ~= "event" and not (mode == "farm" and Hub.Presents and Hub.Presents.active()) and not (Hub.bossFarmTravelBlocked and Hub.bossFarmTravelBlocked(mode, myGen)) and not (mode == "raid" and Hub.raidDowntimeBlocksRaid and Hub.raidDowntimeBlocksRaid()) and not (mode == "raid" and Hub.raidFarmingTeamRequired and Hub.raidFarmingTeamRequired() and not Hub.isRaidFarmingTeamConfirmedForAction()) and not (mode == "raid" and Hub.raidSecretChestHolding and Hub.raidSecretChestHolding()) and autoAttackRemote and autoAttackRemote:IsA("RemoteEvent") then
             pcall(function()
                 local fire = autoAttackRemote.FireServer
                 if type(fire) == "function" and Hub.isCombatRunCurrent(mode, myGen) and modeToggle.Value
-                    and getCurrentGamemodeId() ~= "dungeon" then fire(autoAttackRemote, true) end
+                    and getCurrentGamemodeId() ~= "dungeon" and not (mode == "farm" and Hub.Presents and Hub.Presents.active()) then fire(autoAttackRemote, true) end
             end)
         end
 
@@ -24201,6 +24555,7 @@ startCombatLoop = function(mode)
             return ownsCombatMovement() and (not Hub.farmBossMovementAllowed or Hub.farmBossMovementAllowed(mode, myGen))
                 and (not Hub.safeFarmAllowsAction or Hub.safeFarmAllowsAction("engage", mode, myGen))
                 and (not farmPresentTarget or Hub.isFarmPresentCurrent(farmPresentTarget))
+                and (mode ~= "farm" or not Hub.Presents or Hub.Presents.targetAllowed(currentTarget ~= nil and Hub.isFarmPresentCurrent(currentTarget)))
                 and (mode ~= "defense" or isEcsEnemyAliveInCurrentWorld(currentTarget))
                 and (mode ~= "defense" or not Hub.isDefenseTargetAllowed or Hub.isDefenseTargetAllowed(currentTarget))
                 and (mode ~= "defense" or ownsCombatMovement())
@@ -24238,6 +24593,13 @@ startCombatLoop = function(mode)
                     task.wait(0.25)
                     continue
                 end
+            end
+            if mode == "farm" and Hub.Presents and Hub.Presents.tick(myGen) then
+                if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition() end
+                currentTarget, lastEngagedPackId, farmPresentTarget = nil, nil, nil
+                CombatState.selectedEntity, CombatState.selectedPackSource = nil, nil
+                task.wait(0.25)
+                continue
             end
             if mode == "farm" and Hub.tickSafeFarm and Hub.tickSafeFarm(mode, myGen, nil, statusParagraph) then
                 currentTarget, lastEngagedPackId = nil, nil
@@ -24631,6 +24993,8 @@ startCombatLoop = function(mode)
                 currentTarget = nil
             elseif farmPresentTarget then
                 currentTarget = farmPresentTarget
+            elseif mode == "farm" and Hub.Presents and Hub.Presents.active() then
+                currentTarget = nil
             elseif targetFilter == false and not (mode == "farm" and Hub.hasFarmTargetOverride and Hub.hasFarmTargetOverride(myGen)) then
                 currentTarget = nil
             else
@@ -25169,13 +25533,13 @@ task.spawn(function()
             pcall(claimWorldDropsIfAny)
         end
 
-        if CombatState.activeMode ~= "tower" and not standaloneRegen.retreat and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon" and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and not (Hub.raidTeamWantsHoldAttack and Hub.raidTeamWantsHoldAttack()) and (UI.AlwaysAutoAttackToggle and UI.AlwaysAutoAttackToggle.Value) and (now - lastAutoAttackSync) >= Config.AutoAttackSyncInterval then
+        if CombatState.activeMode ~= "tower" and not standaloneRegen.retreat and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon" and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.Presents and Hub.Presents.active()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and not (Hub.raidTeamWantsHoldAttack and Hub.raidTeamWantsHoldAttack()) and (UI.AlwaysAutoAttackToggle and UI.AlwaysAutoAttackToggle.Value) and (now - lastAutoAttackSync) >= Config.AutoAttackSyncInterval then
             lastAutoAttackSync = now
             local aa = getNetworkRemote(Config.Remotes.SetAutoAttack)
             if aa and aa:IsA("RemoteEvent") then
                 pcall(function()
                     local fire = aa.FireServer
-                    if CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon" and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and not (Hub.raidTeamWantsHoldAttack and Hub.raidTeamWantsHoldAttack()) and (not Hub.Events or Hub.Events.actionAllowed()) then fire(aa, true) end
+                    if CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon" and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.Presents and Hub.Presents.active()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and not (Hub.raidTeamWantsHoldAttack and Hub.raidTeamWantsHoldAttack()) and (not Hub.Events or Hub.Events.actionAllowed()) then fire(aa, true) end
                 end)
             end
             if UI.OpClientPassUnlockToggle and UI.OpClientPassUnlockToggle.Value then
@@ -25236,6 +25600,7 @@ task.spawn(function()
         pcall(Hub.refreshRaidStanding)
         pcall(Hub.refreshRaidCatalog)
         if Hub.Events then pcall(Hub.Events.tick) end
+        if Hub.Presents then pcall(Hub.Presents.maintain) end
         if not (Hub.Events and Hub.Events.blocking()) then pcall(Hub.tryResumeRaidOnLobby) end
         pcall(Hub.observeRaidResultCombat)
         pcall(Hub.superviseCombatWorker)
