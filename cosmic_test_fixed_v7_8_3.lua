@@ -1,4 +1,32 @@
--- Cosmic Hub v7.8.16 Events Presents v1. Run this complete bundle.
+-- Cosmic Hub v7.8.16 Event Cancel fix1. Run this complete bundle.
+-- BEGIN COSMIC EVENT CANCEL FIX1 UPGRADE
+-- The original bootstrap refuses duplicate launches. Replace only this game's old Cosmic session.
+do
+ if game.GameId~=10778033190 then return end
+ local boxes,seen={},{}
+ local function add(box)if type(box)=='table'and not seen[box]then seen[box]=true;boxes[#boxes+1]=box end end
+ if type(getgenv)=='function'then local ok,box=pcall(getgenv);if ok then add(box)end end
+ add(_G);add(shared)
+ local stopped={}
+ for _,box in ipairs(boxes)do
+  local runtime=rawget(box,'__COSMIC_HUB_RUNTIME')
+  if type(runtime)=='table'and runtime.alive==true and not stopped[runtime]then
+   stopped[runtime]=true
+   if type(runtime.cleanup)~='function'then error('Existing Cosmic runtime cannot be safely replaced.')end
+   local ok=pcall(runtime.cleanup)
+   if not ok or runtime.alive==true then error('Existing Cosmic cleanup did not finish; new build was not started.')end
+  end
+ end
+ for _,box in ipairs(boxes)do
+  local boot=rawget(box,'__COSMIC_HUB_RECOVERY')
+  if type(boot)=='table'and boot.alive==true and not stopped[boot]then
+   stopped[boot]=true
+   if type(boot.stop)~='function'or not pcall(boot.stop,boot)or boot.alive==true then error('Previous Cosmic recovery did not stop; new build was not started.')end
+  end
+ end
+end
+-- END COSMIC EVENT CANCEL FIX1 UPGRADE
+
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +131,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_events_presents_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_event_cancel_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -23138,6 +23166,10 @@ return function(E)
  end
  local function pending(o)
   local b=state.body;local e=b.effect
+  if b.cancelRequested and e.kind=='home_move'and call(E.localMoveReleased,e,o)==true then
+   -- Retiring a canceled local owner does not assert arrival at its old destination.
+   local next=copy();next.effect=false;state.effectJob=nil;commit(next,nil,true);return true
+  end
   if b.cancelRequested and e.kind=='boss_visit'and call(E.bossReleased)==true then
    local next=copy();next.effect=false;state.effectJob=nil;commit(next,nil,true);return true
   end
@@ -23693,6 +23725,7 @@ end
   return false
  end
  local resumeJobs={}
+ local homeMoveJobs={}
  local function prepareResume(o,j)
   if o.mode~='overworld'or o.area~='champion_city'or not actionsReleased(o)then return false end
   if not retired[j.origin.runId]then
@@ -23715,11 +23748,16 @@ end
  local function delegatedBegin(e,owner,o)
   local job={state='pending'}
   if e.kind=='home_move'then
-   Runtime.nativeTask.spawn(function()
-    local b=ownedBody();local h=b and b.journal and b.journal.origin.position
-    if not h or not owner()then job.state='unsent';return end
-    local moved=F.run(owner,teleportCharacterTo,Vector3.new(h.x,h.y,h.z),nil,owner,true)
-    if moved and owner()then job.state='sent'else job.state='unknown'end
+   local move={active=false};homeMoveJobs[e.id]=move
+   move.thread=Runtime.nativeTask.spawn(function()
+    move.active=true
+    local ok,result=pcall(function()
+     local b=ownedBody();local h=b and b.journal and b.journal.origin.position
+     if not h or not owner()then return'unsent'end
+     local moved=F.run(owner,teleportCharacterTo,Vector3.new(h.x,h.y,h.z),nil,owner,true)
+     return moved and owner()and'sent'or'unknown'
+    end)
+    move.active=false;job.state=ok and result or'unknown'
    end)
   elseif e.kind=='resume_mode'then
    F.resumeMode=e.mode;resumeJobs[e.id]={mode=e.mode,oldRun=ownedBody().journal.origin.runId,started=false,job=job};job.state='sent'
@@ -24138,6 +24176,16 @@ end
    if j and j~=false and j.phase=='done'and j.origin.mode=='overworld'then Hub.bossFarmPreserveWorld=j.origin.world
    else local o=observe(false);Hub.bossFarmPreserveWorld=o.ready and o.mode=='overworld'and o.area or nil end
    if CombatState.activeMode=='event'then CombatState.generation+=1;CombatState.activeMode=nil;Hub.retireCombatWorker()end
+  end,
+  localMoveReleased=function(e,o)
+   local b=ownedBody()
+   if not alive()or not b or b.cancelRequested~=true or type(b.effect)~='table'or b.effect.id~=e.id
+    or e.kind~='home_move'or not o or not o.ready or not actionsReleased(o)then return false end
+   local move=homeMoveJobs[e.id]
+   if move and move.active==true and not(type(move.thread)=='thread'and coroutine.status(move.thread)=='dead')then return false end
+   -- A reload has no dispatched local callback. Canceled old-scope owners cannot pivot.
+   -- Native RPC effects never use this retirement path or acquire a fake arrival receipt.
+   return o.native and o.native.windowKnown==true and o.native.window==nil and o.native.inputSuppressed==false
   end,
   begin=function(e,owner,o)return F.run(owner,native.begin,e,owner,o)end,poll=native.poll,receipt=native.receipt,abort=native.abort,
   chest=function()return findChest()end,existingChestReward=existingChestReward,
