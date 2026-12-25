@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Dungeon Start Fix 2. Native uncovered Start skips eager local card resolution after the observed pre-send exception. Run the complete bundle.
+-- Cosmic Hub v7.8.16 Events v1. Run this complete bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_dungeon_start_fix2_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_events_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -535,11 +535,13 @@ end
 function Runtime.schedule(method, delaySeconds, callback, ...)
     if not Runtime.alive then return nil end
     local args = table.pack(...)
+    local eventPermit = Runtime.events and Runtime.events.getPermit()
     local thread = coroutine.create(function()
         local ok, err = true, nil
         if Runtime.alive then
             ok, err = xpcall(function()
-                callback(table.unpack(args, 1, args.n))
+                if eventPermit and Runtime.events then Runtime.events.run(eventPermit, callback, table.unpack(args, 1, args.n))
+                else callback(table.unpack(args, 1, args.n)) end
             end, debug.traceback)
         end
         Runtime.threads[coroutine.running()] = nil
@@ -1091,6 +1093,7 @@ local CombatState = {
     activeMode = nil, -- "farm" | "boss" | "raid" | "tower" | "defense" | "watch" (temporary boss visit) | nil
 }
 Hub.isCombatRunCurrent = function(mode, generation)
+    if Hub.Events and not Hub.Events.allowedMode(mode) then return false end
     return Runtime.alive and not Hub.isInitializingPreferences and not Hub.applyingPreferences and not Hub.restoringAutomaticSettings
         and CombatState.activeMode == mode and CombatState.generation == generation
 end
@@ -2526,6 +2529,7 @@ local ClientServicesFolder = ClientFolder and ClientFolder:FindFirstChild("servi
 local ClientRaidSelectService = safeRequire(ClientServicesFolder and ClientServicesFolder:FindFirstChild("ClientRaidSelectService"))
 
 local function getNetworkRemote(name)
+    if Hub.Events and not Hub.Events.remoteAllowed(name) then return nil end
     if type(name) ~= "string" or name == "" then
         return nil
     end
@@ -2782,6 +2786,8 @@ Hub.streamingDiagnostics = function()
 end
 
 local function teleportCharacterTo(targetCFOrPos, lookAtPos, stillValid, farmMovement, beforePivot)
+    local previousOwner = stillValid
+    stillValid = function() return (not previousOwner or previousOwner()) and (not Hub.Events or Hub.Events.actionAllowed()) end
     if not Runtime.alive or (stillValid and not stillValid()) then return false end
     local char = getCharacter()
     local root = getCharacterRoot()
@@ -2852,6 +2858,7 @@ local function travelToOverworldWorld(worldId, timeoutSec)
     end
 
     local ok, cfOrRes, errMsg = pcall(function()
+        if Hub.Events and not Hub.Events.actionAllowed() then return nil end
         return travelRemote:InvokeServer(worldId)
     end)
 
@@ -7502,6 +7509,7 @@ Hub.bindNetworkListeners = function()
     end)
 
     connectIncoming(Config.Remotes.MatchResultsSnapshot, function(payload)
+        if Hub.Events then Hub.Events.snapshotEvent(payload) end
         Hub.observeTowerSnapshot(payload)
         if Hub.Defense and Hub.Defense.snapshotEvent then Hub.Defense.snapshotEvent(payload)
         elseif type(payload) == "table" and payload.gamemodeId == "defense" and workspace:GetAttribute("GamemodeId") == "defense" then
@@ -7573,6 +7581,7 @@ Hub.bindNetworkListeners = function()
     end)
 
     connectIncoming(Config.Remotes.ResourcesGetShow, function(amounts, metadata)
+        if Hub.Events then Hub.Events.rewardEvent(amounts, metadata) end
         if Hub.observeGameplayReward then pcall(Hub.observeGameplayReward,amounts) end
         if Hub.observeNativeChestReward then Hub.observeNativeChestReward(amounts, metadata) end
         Hub.observeResourcePopup()
@@ -8367,7 +8376,7 @@ end
 -- v7.8 SAFE FARM POLICY
 Hub.safeFarmScope = function(mode, generation)
     if not (UI.SafeFarmToggle and UI.SafeFarmToggle.Value) or getCurrentGamemodeId() ~= "overworld" then return false end
-    if mode == nil or mode == "farm" or mode == "watch" then return true end
+    if mode == nil or mode == "farm" or mode == "watch" or mode == "event" then return true end
     if mode ~= "raid" then return false end
     local flow, boss = Hub.raidDowntimeFlow, Hub.bossFarmExcursion
     return (flow ~= nil and flow.generation == generation and flow.phase ~= "resume_lobby")
@@ -11045,12 +11054,13 @@ Hub.actionControls = {
     RaidFarmingTeamSelect = "chest", RaidDropTeamSelect = "chest",
 }
 Hub.withActionLock = function(action, operation)
+    if Hub.Events and not Hub.Events.actionAllowed() then return nil end
     if not Runtime.alive or Hub.isInitializingPreferences or Hub.applyingPreferences or Hub.restoringAutomaticSettings then return nil end
     if Hub.pendingActions[action] then
         return nil, L("Aguardando a resposta anterior.", "Waiting for the previous request.")
     end
     local epoch = Hub.actionEpoch[action]
-    local function stillCurrent() return Runtime.alive and epoch == Hub.actionEpoch[action] end
+    local function stillCurrent() return Runtime.alive and epoch == Hub.actionEpoch[action] and (not Hub.Events or Hub.Events.actionAllowed()) end
     Hub.pendingActions[action] = true
     Hub.actionOwnerThreads[action] = coroutine.running()
     Hub.actionRequests = Hub.actionRequests or {}
@@ -11813,6 +11823,7 @@ local Tabs = {
     Tower    = addHubTab(T("Torre", "Tower"), "layers"),
     Defense  = addHubTab(T("Defesa", "Defense"), "shield"),
     Dungeon  = addHubTab(T("Dungeon", "Dungeon"), "door-open"),
+    Event    = addHubTab(T("Evento", "Event"), "snowflake"),
     Merchant = addHubTab(T("Mercador", "Merchant"), "shopping-cart"),
     Summons  = addHubTab(T("Invocações", "Summons"), "star"),
     Quests   = addHubTab(T("Missões", "Quests"), "scroll-text"),
@@ -12214,6 +12225,7 @@ Hub.buildFarmTab = function()
     end)
 
     local function refreshEnemyDropdown(pruneMissing)
+        if Hub.Events and Hub.Events.blocking() then return end
         if Hub.bossFarmExcursion then return end
         if Hub.bossFarmPreserveWorld then
             if getCurrentOverworldWorldId() ~= Hub.bossFarmPreserveWorld then return end
@@ -12284,7 +12296,7 @@ Hub.buildFarmTab = function()
         task.delay(1.5, function()
             local curMapId = getCurrentMapId()
             local currentWorldId = getCurrentOverworldWorldId()
-            if Hub.bossFarmExcursion or (Hub.bossFarmPreserveWorld and currentWorldId ~= Hub.bossFarmPreserveWorld) then return end
+            if (Hub.Events and Hub.Events.blocking()) or Hub.bossFarmExcursion or (Hub.bossFarmPreserveWorld and currentWorldId ~= Hub.bossFarmPreserveWorld) then return end
             local changed = (curMapId ~= nil and lastEnemyMapId ~= nil and curMapId ~= lastEnemyMapId)
                 or (currentWorldId ~= nil and lastEnemyWorldId ~= nil and currentWorldId ~= lastEnemyWorldId)
             -- Startup replication and temporary nil metadata are not world changes.
@@ -12300,7 +12312,7 @@ Hub.buildFarmTab = function()
             task.wait(2.0)
             if not isCurrentHubSessionAlive() then break end
             local curWorldId = getCurrentOverworldWorldId()
-            if Hub.bossFarmExcursion or (Hub.bossFarmPreserveWorld and curWorldId ~= Hub.bossFarmPreserveWorld) then continue end
+            if (Hub.Events and Hub.Events.blocking()) or Hub.bossFarmExcursion or (Hub.bossFarmPreserveWorld and curWorldId ~= Hub.bossFarmPreserveWorld) then continue end
             if curWorldId ~= nil and curWorldId ~= lastEnemyWorldId then
                 local changed = lastEnemyWorldId ~= nil
                 lastEnemyWorldId = curWorldId
@@ -12431,6 +12443,30 @@ end
 Hub.buildTowerTab()
 -- END v7.5 TOWER TAB
 
+-- BEGIN HOURLY EVENT UI
+do
+ UI.eventStatusParagraph=addHubControl(Tabs.Event,'AddParagraph',{
+  Title=T('Status do Evento','Event Status'),Content='Waiting for the next enabled hourly event.',
+ })
+ UI.AutoKingYetiToggle=addHubControl(Tabs.Event,'AddToggle','AutoKingYeti',{
+  Title=T('Auto King Yeti','Auto King Yeti'),Default=false,
+  Description=T('Vai à Champion City às :59. Após o evento, verifica os chefes selecionados e retoma a atividade anterior.','Stages in Champion City at :59. After the event, checks selected Boss Watch targets and resumes the prior activity.'),
+ })
+ UI.YetiMobsFirstToggle=addHubControl(Tabs.Event,'AddToggle','YetiMobsFirst',{
+  Title=T('Atacar Lacaios Primeiro','Target Spawned Mobs First'),Default=false,
+  Description=T('Prioriza os inimigos da arena quando aparecem e depois volta ao Yeti.','Prioritizes spawned arena mobs, then returns to the Yeti.'),
+ })
+ UI.AutoCandyStormToggle=addHubControl(Tabs.Event,'AddToggle','AutoCandyStorm',{
+  Title=T('Auto Candy Cane Storm','Auto Candy Cane Storm'),Default=false,
+  Description=T('Vai à Champion City às :29 e segue o mundo anunciado. Continua após 15 presentes até o Golden Gift.','Stages in Champion City at :29 and follows the announced world. Continues past 15 presents until the Golden Gift.'),
+ })
+ addHubControl(Tabs.Event,'AddParagraph',{
+  Title=T('Prioridade e Retorno','Priority and Return'),
+  Content=T('Eventos têm prioridade. Instâncias interrompidas reiniciam do começo; o farm retorna ao mundo e ponto anteriores. Nesta versão, Boss Watch atua somente após eventos.','Events take priority. Interrupted instances restart from the beginning; farming returns to the previous world and point. In this version, Boss Watch runs only after events.'),
+ })
+end
+-- END HOURLY EVENT UI
+
 -- BEGIN AUTO DUNGEON UI
 do
  UI.dungeonStatusParagraph=addHubControl(Tabs.Dungeon,'AddParagraph',{
@@ -12454,7 +12490,7 @@ do
  })
  UI.DungeonRedGateRepeatToggle=addHubControl(Tabs.Dungeon,'AddToggle','DungeonRedGateRepeat',{
   Title=T('Desistir e Repetir sem Red Gate','Forfeit & Repeat if No Red Gate'),Default=false,
-  Description=T('A/S: sai sem Red Gate e abre outro portal na Champion City. Após vitória com Red Gate, usa Retry nativo.','A/S: leaves without a Red Gate and opens another portal in Champion City. After a Red Gate victory, uses native Retry.'),
+  Description=T('A/S: sai sem Red Gate. Após vitória, sempre volta à Champion City e abre outro portal, mantendo Auto Dungeon ON.','A/S: leaves without a Red Gate. After victory, always returns to Champion City and opens another portal, keeping Auto Dungeon ON.'),
  })
  local changingEndAction=false
  local function exclusive(chosen)
@@ -13370,7 +13406,7 @@ local function forceUnlockClientPasses()
     if (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon") and aa and aa:IsA("RemoteEvent") then
         pcall(function()
             local fire = aa.FireServer
-            if (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon") and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon") then fire(aa, true) end
+            if (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon") and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and (CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon") and (not Hub.Events or Hub.Events.actionAllowed()) then fire(aa, true) end
         end)
     end
     return #passKeys, fired
@@ -18098,12 +18134,15 @@ return M
         {'trait','AutoTraitRoll'},{'merchant','AutoBuyMerchants','AutoBuyMerchantsToggle'},
         {'raid','AutoEnterRaidPortal','AutoEnterRaidToggle'},{'boss','AutoEnterBossGate','AutoEnterBossGateToggle'},
         {'boss_watch','FarmBossWatch','FarmBossWatchToggle'},
+        {'event','AutoKingYeti','AutoKingYetiToggle'},{'event','AutoCandyStorm','AutoCandyStormToggle'},
     }
     local function intent()
         local active,unknown={},false
         for _,j in ipairs(jobs)do
             local r=Hub.settingsControls and Hub.settingsControls[j[2]]
             local v=selected(j[2],j[3] and UI[j[3]] or (r and r.control))
+            if j[1]=='boss_watch' and Hub.Events and not Hub.Events.bossActive then v=false end
+            if j[1]=='event' and Hub.Events and not Hub.Events.watchdogActive() then v=false end
             if v==true then active[j[1]]=true elseif v==nil then unknown=true end
         end
         local scopeJobs={};for key in pairs(active)do scopeJobs[key]=true end
@@ -18229,6 +18268,8 @@ return M
         local recovery=Hub.sessionRecovery
         if recovery and recovery.awaitingInput and recovery:awaitingInput()then return 'input_required' end
         local heldJobs={}
+        local eventHold=Hub.Events and Hub.Events.intentionalHold()
+        if eventHold then return eventHold end
         local d=Hub.Defense
         local dungeon=Hub.Dungeon
         if active.dungeon and dungeon and dungeon.generation==CombatState.generation
@@ -19195,6 +19236,7 @@ end
 
 -- v7.8.1 INDEPENDENT BOSS VISITS
 Hub.chooseFarmBossCandidate = function(owner, now)
+    if Hub.Events then local definition = Hub.Events.bossDefinition(); return owner() and definition or nil end
     local intent, candidate, rank = Hub.farmHuntIntent or 0, nil, nil
     local selected = Hub.getSelectedFarmBosses()
     if not owner() then return nil end
@@ -19280,6 +19322,7 @@ Hub.completeFarmBossReturn = function(flow, now, root)
     if interval ~= interval or interval == math.huge or interval == -math.huge then interval = 30 end
     Hub.farmBossNextCheck[flow.definition.key] = now + math.clamp(interval, 15, 180)
     flow.completed = true
+    if Hub.Events then Hub.Events.bossReturned(flow) end
     Hub.bossFarmExcursion = nil
     if flow.raidFlow and (flow.homeKind == "savedSpot" or flow.returnStationary) then
         flow.raidFlow.stationaryRoot, flow.raidFlow.lastAttackAt = root, nil
@@ -19310,6 +19353,7 @@ Hub.retireIndependentBossVisit = function(lease)
 end
 
 Hub.tickIndependentBossVisits = function()
+    if Hub.Events and not Hub.Events.bossActive then return false end
     local lease = Hub.bossWatchLease
     if lease then
         if not Hub.isCombatRunCurrent("watch", lease.generation) then return Hub.retireIndependentBossVisit(lease) end
@@ -19708,6 +19752,7 @@ Hub.queueFarmBossApproach = function(flow, observation)
 end
 
 Hub.tickFarmBossDetour = function(mode,generation,raidFlow,allowance)
+    if Hub.Events and (mode ~= "watch" or not Hub.Events.bossActive) then return false end
     if not Hub.isCombatRunCurrent(mode,generation)then return false end
     local flow=Hub.bossFarmExcursion
     local function stillOwns()return Hub.isCombatRunCurrent(mode,generation)and Hub.bossFarmExcursion==flow end
@@ -19776,6 +19821,7 @@ Hub.tickFarmBossDetour = function(mode,generation,raidFlow,allowance)
     end
     if not flow.arrivedAt then flow.arrivedAt=os.clock()end
     local observation=Hub.observeFarmBoss(flow.definition)
+    if Hub.Events then Hub.Events.bossObserved(flow, observation) end
     if not stillOwns()then return false end
     if not flow.sawTarget and observation.state=="live"and observation.otherWorld==true and isFiniteVector3(observation.position)then
         flow.approachDeadline=flow.approachDeadline or(os.clock()+8)
@@ -21014,7 +21060,7 @@ local phases={new=1,selecting=2,selected=3,starting=4,admitted=5,terminal=6,retr
 local fields={version=true,gameId=true,userId=true,id=true,rank=true,access=true,phase=true,
  selectionSent=true,startSent=true,retrySent=true,returnSent=true,exitSent=true,fullClear=true,
  lobbyId=true,portalId=true,runId=true,activityId=true,startedAt=true,outcome=true,redGateConfirmed=true,rejectSent=true,rejectRooms=true,
- redGateReentry=true,priorPortalId=true,priorLobbyId=true}
+ redGateReentry=true,priorPortalId=true,priorLobbyId=true,redGateReturn=true}
 local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
 local function text(v)return type(v)=='string'and #v>0 and #v<=256 and not v:find('%c')end
 local function copy(r)local out={};for k,v in pairs(r)do out[k]=v end;return out end
@@ -21030,6 +21076,7 @@ function J.validate(r,userId)
  if r.exitSent~=nil and type(r.exitSent)~='boolean'then return nil end -- absent in the supported previous v1 format
  if r.redGateConfirmed~=nil and type(r.redGateConfirmed)~='boolean'or r.rejectSent~=nil and type(r.rejectSent)~='boolean'then return nil end
  if r.redGateReentry~=nil and type(r.redGateReentry)~='boolean'then return nil end
+ if r.redGateReturn~=nil and type(r.redGateReturn)~='boolean'then return nil end
  for _,k in ipairs({'lobbyId','portalId','runId','activityId','priorPortalId','priorLobbyId'})do if r[k]~=nil and not text(r[k])then return nil end end
  if(r.priorPortalId~=nil or r.priorLobbyId~=nil)and not r.redGateReentry then return nil end
  local phase=phases[r.phase]
@@ -21051,8 +21098,9 @@ function J.validate(r,userId)
  if r.redGateConfirmed and(phase<5 or(r.rank~='A'and r.rank~='S'))then return nil end
  if r.retrySent and r.returnSent or r.exitSent and(r.retrySent or r.returnSent)then return nil end
  if r.retrySent or r.returnSent then
-  if r.outcome~='victory'or not r.fullClear or phase<7 then return nil end
+  if r.outcome~='victory'or(not r.fullClear and not r.redGateReturn)or phase<7 then return nil end
  end
+ if r.redGateReturn and(not r.returnSent or r.retrySent or(r.rank~='A'and r.rank~='S')or(r.phase~='returning'and r.phase~='returned'))then return nil end
  if r.phase=='retrying'and(not r.retrySent or r.returnSent)then return nil end
  if(r.phase=='returning'or r.phase=='returned')and(not r.returnSent or r.retrySent)then return nil end
  if(r.phase=='exiting'or r.phase=='exited')and(not r.exitSent or phase<7)then return nil end
@@ -21072,7 +21120,7 @@ function J.change(record,updates)
   if(k=='id'or k=='version'or k=='gameId'or k=='userId'or k=='rank'or k=='access')and v~=r[k]then return nil end
   if(k=='runId'or k=='activityId'or k=='startedAt')and r[k]~=nil and v~=r[k]then return nil end
   if(k=='redGateReentry'or k=='priorPortalId'or k=='priorLobbyId'or k=='outcome')and r[k]~=nil and v~=r[k]then return nil end
-  if(k=='selectionSent'or k=='startSent'or k=='retrySent'or k=='returnSent'or k=='exitSent'or k=='fullClear'or k=='redGateConfirmed'or k=='rejectSent')and r[k]==true and v~=true then return nil end
+  if(k=='selectionSent'or k=='startSent'or k=='retrySent'or k=='returnSent'or k=='exitSent'or k=='fullClear'or k=='redGateConfirmed'or k=='rejectSent'or k=='redGateReturn')and r[k]==true and v~=true then return nil end
   if k=='rejectRooms'and r[k]~=nil and v~=r[k]then return nil end
   r[k]=v
  end
@@ -21083,6 +21131,7 @@ function J.rollbackUnsent(record,before,kind)
  local changes={select={phase='selecting',selectionSent=true},start={phase='starting',startSent=true},
   retry={phase='retrying',retrySent=true},lobby={phase='returning',returnSent=true},exit={phase='exiting',exitSent=true},reject={phase='rejecting',rejectSent=true,rejectRooms=type(record)=='table'and record.rejectRooms or nil}}
  if not changes[kind]or type(before)~='table'or type(record)~='table'then return nil end
+ if kind=='lobby'and record.redGateReturn==true and before.redGateReturn~=true then changes.lobby.redGateReturn=true end
  local expected=J.change(before,changes[kind]);local prior=J.validate(before,before.userId)
  if not expected or not prior then return nil end
  for k,v in pairs(expected)do if record[k]~=v then return nil end end
@@ -21398,7 +21447,16 @@ return function(ports,P,J)
   if j.phase=='returning'or j.phase=='returned'then
    if not o.repeatRun and not o.redGateRepeat then ports.stop('Dungeon repeat stopped after returning.');return {kind='wait'}end
    if j.phase~='returned'and not commit(J.change(j,{phase='returned'}),o)then return wait('Could not preserve the confirmed Dungeon return.')end
-   if not commit(fresh(o,nil,nil,o.redGateRepeat and j.redGateConfirmed and j or nil),o)then return wait('Could not preserve the next Dungeon entry.')end
+   if o.redGateRepeat then
+    if not redEnabled(o)then ports.stop('Red-gate search stopped after returning.');return{kind='wait'}end
+    if o.world~='champion_city'then
+     if not text(o.world)then return wait('Waiting for the returned overworld identity.')end
+     if o.safeFarm then return wait('Champion City travel paused while Safe Farm is ON.',true)end
+     if ports.clock()>=(C.nextCityAt or 0)then C.nextCityAt=ports.clock()+5;dispatch('altar',{},o)end
+     return wait('Returning to Champion City before the next red-gate search portal.')
+    end
+   end
+   if not commit(fresh(o,nil,nil,o.redGateRepeat and j or nil),o)then return wait('Could not preserve the next Dungeon entry.')end
    C.pending=nil;return wait('Dungeon return confirmed; preparing the next selected rank.')
   end
   if j.phase=='admitted'or j.phase=='terminal'or j.phase=='retrying'then
@@ -21468,7 +21526,14 @@ return function(ports,P,J)
    return{kind='wait'}
   end
   local redMode=o.redGateRepeat==true and(j.rank=='A'or j.rank=='S')
-  if not(o.repeatRun or redMode and j.redGateConfirmed)or s.status~='victory'or not j.fullClear then
+  if redMode and s.status=='victory'then
+   if o.resultReady~=true or o.lobbyReady~=true then return wait('Waiting for native Dungeon results and lobby return readiness.')end
+   local requested,reason=request('lobby',{phase='returning',returnSent=true,redGateReturn=true},{},o)
+   if not requested then return wait(reason)end
+   ports.status('Dungeon victory confirmed; returning to Champion City for the next red-gate search portal.',false)
+   return{kind='wait'}
+  end
+  if not o.repeatRun or s.status~='victory'or not j.fullClear then
    local label=s.status=='defeat'and'Dungeon defeat confirmed; stopped at results.'
     or not j.fullClear and'Dungeon result confirmed; full clear was not confirmed. Stopped for review.'
     or'Dungeon complete; stopped at results.'
@@ -21477,7 +21542,6 @@ return function(ports,P,J)
   if o.resultReady~=true then return wait('Waiting for native Dungeon results and presentation to settle.')end
   local changed=o.rank~=j.rank or o.access~=j.access
   if not changed and o.retryReady==nil then return wait('Native Dungeon Retry availability is unconfirmed.')end
-  if redMode and not changed and o.retryReady~=true then return wait('Waiting for native Retry after the red-gate clear; no fresh portal will be substituted.')end
   if not changed and o.retryReady==true then
    local requested,reason=request('retry',{phase='retrying',retrySent=true},{},o)
    if not requested then return wait(reason)end
@@ -21873,8 +21937,8 @@ return function(E,P,J,newDungeon)
   if kind=='exit'then return returnOn and not repeatOn and not red end
   if kind~='retry'and kind~='lobby'then return true end
   local j=D.controller.journal
-  local redRepeat=red and not repeatOn and j and(j.rank=='A'or j.rank=='S')and j.redGateConfirmed==true
-  return not returnOn and(repeatOn and not red or redRepeat)and U.DungeonRankDropdown and U.DungeonRankDropdown.Value==o.rank and access()==o.access
+  local redReturn=kind=='lobby'and red and not repeatOn and j and(j.rank=='A'or j.rank=='S')
+  return not returnOn and(repeatOn and not red or redReturn)and U.DungeonRankDropdown and U.DungeonRankDropdown.Value==o.rank and access()==o.access
  end
  local function rejectBinding(o,current,duringDeparture)
   if not current()or not D.ports.authorized('reject',o)then return nil end
@@ -22359,6 +22423,1511 @@ end
 end
 -- END AUTO DUNGEON RUNTIME
 
+-- BEGIN HOURLY EVENT RUNTIME
+do
+ (function()
+ local S=(function()
+-- Pure preparation policy. A time window is never proof of an active event.
+local P={}
+local gameId=10778033190
+local function finite(n)return type(n)=='number'and n==n and n>0 and n<=1e12 end
+local function slot(kind,at)
+ return finite(at)and at%1==0 and((kind=='yeti'and at%3600==0)or(kind=='storm'and at%3600==1800))
+end
+local function key(kind,at)return tostring(gameId)..':'..kind..':'..tostring(at)end
+function P.identity(raw)
+ if type(raw)~='table'or raw.gameId~=gameId or not slot(raw.kind,raw.scheduledAt)
+  or raw.key~=key(raw.kind,raw.scheduledAt)then return nil end
+ for k in pairs(raw)do if k~='gameId'and k~='kind'and k~='scheduledAt'and k~='key'then return nil end end
+ return{gameId=gameId,kind=raw.kind,scheduledAt=raw.scheduledAt,key=raw.key}
+end
+local function history(raw,userId)
+ if not finite(userId)or userId%1~=0 or type(raw)~='table'or raw.version~=1
+  or raw.gameId~=gameId or raw.userId~=userId then return nil end
+ for k in pairs(raw)do if k~='version'and k~='gameId'and k~='userId'and k~='yeti'and k~='storm'then return nil end end
+ for _,kind in ipairs({'yeti','storm'})do if raw[kind]~=false and not slot(kind,raw[kind])then return nil end end
+ return{version=1,gameId=gameId,userId=userId,yeti=raw.yeti,storm=raw.storm}
+end
+function P.window(serverTime,switches,rawHistory,userId)
+ if not finite(serverTime)then return nil,'unknown_time' end
+ if type(switches)~='table'then return nil,'unknown_settings'end
+ local h=history(rawHistory,userId);if not h then return nil,'unknown_history'end
+ local second=math.floor(serverTime)
+ local minute=math.floor(second/60)%60
+ local kind,at
+ if minute==59 then kind='yeti';at=math.floor(second/3600)*3600+3600
+ elseif minute==29 then kind='storm';at=math.floor(second/3600)*3600+1800
+ else return nil,'outside_preparation'end
+ if switches[kind]~=true then return nil,'disabled'end
+ if h[kind]~=false and h[kind]>=at then return nil,'already_reserved'end
+ return P.identity({gameId=gameId,kind=kind,scheduledAt=at,key=key(kind,at)}),'preparation'
+end
+function P.reserve(rawHistory,rawCandidate,userId)
+ local h,c=history(rawHistory,userId),P.identity(rawCandidate)
+ if not h or not c or h[c.kind]~=false and h[c.kind]>=c.scheduledAt then return nil end
+ h[c.kind]=c.scheduledAt;return h
+end
+function P.history(rawHistory,userId)return history(rawHistory,userId)end
+function P.priority(s)
+ if type(s)~='table'then return'wait'end
+ if s.eventDue==true or s.eventOwned==true then return'event'end
+ if s.eventDue~=false or s.eventOwned~=false then return'wait'end
+ if s.bossPassPending==true then
+  if s.bossWatchEnabled==true then return'boss_watch'end
+  if s.bossWatchEnabled==false and s.bossVisitOwned==false then return'resume'end
+  return'wait'
+ end
+ if s.bossPassPending~=false then return'wait'end
+ -- Event build: visits run only inside a positively pending post-event pass.
+ -- An old visit outside that pass must release; OFF cannot mean released.
+ if s.bossVisitOwned==true then return'wait'end
+ if s.bossVisitOwned==false then return'resume'end
+ return'wait'
+end
+return P
+
+ end)()
+ local J=(function(P)
+-- Pure write-ahead continuation reducer. P is the schedule identity policy.
+-- Native adapters must bind positive acknowledgements; this module sends no actions.
+local J={}
+local fields={version=true,gameId=true,userId=true,nonce=true,intentId=true,session=true,revision=true,event=true,origin=true,phase=true,resumeMode=true,preferencesKey=true}
+local resumeModes={none=true,farm=true,boss=true,raid=true,tower=true,defense=true,dungeon=true}
+local phases={reserved=true,departing=true,event=true,settling=true,boss_watch=true,returning=true,done=true,cancelled=true}
+local steps={reserved={departure_requested='departing',event_unavailable='settling'},departing={event_arrived='event',event_unavailable='settling'},
+ event={event_complete='settling'},settling={rewards_settled='boss_watch'},boss_watch={boss_pass_complete='returning'},returning={origin_restored='done'}}
+local bindings={'userId','intentId','session','revision'}
+local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
+local function integer(n,lo)return finite(n)and n>=lo and n<=1e12 and n%1==0 end
+local function text(s,limit)return type(s)=='string'and #s>0 and #s<=(limit or 256)and not s:find('%c')end
+local function only(raw,allowed)
+ if type(raw)~='table'then return false end
+ for k in pairs(raw)do if not allowed[k]then return false end end
+ return true
+end
+local function origin(raw)
+ if not only(raw,{mode=true,world=true,position=true,runId=true,activityId=true})then return nil end
+ if raw.mode=='overworld'then
+  if not text(raw.world)or raw.runId~=nil or raw.activityId~=nil
+   or not only(raw.position,{x=true,y=true,z=true})then return nil end
+  local p=raw.position
+  for _,k in ipairs({'x','y','z'})do if not finite(p[k])or math.abs(p[k])>1e7 then return nil end end
+  return{mode='overworld',world=raw.world,position={x=p.x,y=p.y,z=p.z}}
+ end
+ if raw.mode~='raid'and raw.mode~='defense'and raw.mode~='dungeon'and raw.mode~='boss'and raw.mode~='tower'then return nil end
+ if raw.world~=nil or raw.position~=nil or not text(raw.runId)or not text(raw.activityId)then return nil end
+ return{mode=raw.mode,runId=raw.runId,activityId=raw.activityId}
+end
+-- This is a canonical identity binding, not a cryptographic authenticator.
+-- The coordinator retains the original full ID separately from a loaded record.
+local function identity(raw,event,home)
+ local pieces={raw.nonce,tostring(raw.userId),raw.session,tostring(raw.revision),event.key,home.mode}
+ if home.mode=='overworld'then
+  pieces[#pieces+1]=home.world
+  for _,k in ipairs({'x','y','z'})do pieces[#pieces+1]=string.format('%.17g',home.position[k])end
+ else pieces[#pieces+1]=home.runId;pieces[#pieces+1]=home.activityId end
+ if raw.resumeMode~=nil then pieces[#pieces+1]=raw.resumeMode;pieces[#pieces+1]=raw.preferencesKey end
+ local out={'event-intent-v1'}
+ for _,piece in ipairs(pieces)do out[#out+1]=tostring(#piece)..':'..piece end
+ return table.concat(out,'|')
+end
+local function validate(raw,userId,expectedIntentId,creating)
+ if not only(raw,fields)or not integer(userId,1)or raw.userId~=userId or raw.version~=1
+  or raw.gameId~=10778033190 or not text(raw.nonce)or not text(raw.session)
+  or not integer(raw.revision,0)or not phases[raw.phase]then return nil end
+ if(raw.resumeMode~=nil or raw.preferencesKey~=nil)and(not resumeModes[raw.resumeMode]or not text(raw.preferencesKey,16384))then return nil end
+ local event,home=P.identity(raw.event),origin(raw.origin)
+ if not event or not home then return nil end
+ local id=identity(raw,event,home)
+ if not creating and(not text(expectedIntentId,32768)or raw.intentId~=expectedIntentId or raw.intentId~=id)then return nil end
+ return{version=1,gameId=10778033190,userId=userId,nonce=raw.nonce,intentId=id,session=raw.session,
+  revision=raw.revision,event=event,origin=home,phase=raw.phase,resumeMode=raw.resumeMode,preferencesKey=raw.preferencesKey}
+end
+function J.validate(raw,userId,expectedIntentId)return validate(raw,userId,expectedIntentId,false)end
+function J.create(candidate,owner,home)
+ if type(owner)~='table'then return nil end
+ return validate({version=1,gameId=10778033190,userId=owner.userId,nonce=owner.nonce,
+  session=owner.session,revision=owner.revision,event=candidate,origin=home,phase='reserved',resumeMode=owner.resumeMode,preferencesKey=owner.preferencesKey},owner.userId,nil,true)
+end
+local function same(r,current)
+ if type(current)~='table'or current.eventKey~=r.event.key then return false end
+ for _,k in ipairs(bindings)do if current[k]~=r[k]then return false end end
+ return true
+end
+function J.owns(raw,current)
+ local r=type(current)=='table'and J.validate(raw,current.userId,current.intentId)or nil
+ return r~=nil and r.phase~='done'and r.phase~='cancelled'and current.enabled==true and same(r,current)
+end
+function J.advance(raw,ack)
+ local r=type(ack)=='table'and J.validate(raw,ack.userId,ack.intentId)or nil
+ if not r or r.phase=='done'or r.phase=='cancelled'or not only(ack,
+  {userId=true,intentId=true,session=true,revision=true,eventKey=true,kind=true,confirmed=true})
+  or ack.confirmed~=true or not same(r,ack)then return nil end
+ local phase=ack.kind=='cancel'and'cancelled'or steps[r.phase]and steps[r.phase][ack.kind]
+ if not phase then return nil end
+ r.phase=phase;return r
+end
+return J
+
+ end)(S)
+ local A=(function(P,J)
+-- Pure admission only. The coordinator persists this transaction before effects.
+-- known/released must come from storage plus current native pending receipts.
+local A={}
+function A.admit(candidate,history,pending,owner,origin)
+ if type(owner)~='table'then return nil end
+ if type(pending)~='table'or pending.known~=true or pending.released~=true then return nil end
+ for k in pairs(pending)do if k~='known'and k~='released'and k~='record'and k~='intentId'then return nil end end
+ if pending.record==false then
+  if pending.intentId~=nil then return nil end
+ else
+  local prior=J.validate(pending.record,owner.userId,pending.intentId)
+  if not prior or prior.phase~='done'and prior.phase~='cancelled'then return nil end
+ end
+ local r=J.create(candidate,owner,origin);local h=P.reserve(history,candidate,owner.userId)
+ if not r or not h then return nil end
+ return{history=h,journal=r,intentId=r.intentId}
+end
+function A.prepare(now,switches,history,pending,owner,origin)
+ if type(owner)~='table'then return nil end
+ local candidate=P.window(now,switches,history,owner.userId);if not candidate then return nil end
+ return A.admit(candidate,history,pending,owner,origin)
+end
+return A
+
+ end)(S,J)
+ local V=(function(P,J)
+-- Bounded durable Event state. P is schedule policy; J is intent journal.
+local V={}
+local fields={version=true,gameId=true,userId=true,serial=true,history=true,journal=true,intentId=true,effect=true,
+ outcome=true,bossSeen=true,bossDownAt=true,chestId=true,reward=true,bossChecks=true,parentIntentId=true,cancelRequested=true,eventEndsAt=true,
+ stormId=true,stormWorld=true,goldenConfirmed=true}
+local kinds={leave=true,city=true,enter_yeti=true,storm_world=true,chest=true,home_world=true,home_move=true,resume_mode=true,boss_visit=true}
+local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
+local function integer(n,lo)return finite(n)and n>=lo and n<=1e12 and n%1==0 end
+local function text(s,limit)return type(s)=='string'and #s>0 and #s<=(limit or 256)and not s:find('%c')end
+local function only(t,keys)if type(t)~='table'then return false end;for k in pairs(t)do if not keys[k]then return false end end;return true end
+local function clone(t)local r={};for k,v in pairs(t)do r[k]=v end;return r end
+function V.empty(userId)
+ if not integer(userId,1)then return nil end
+ return{version=1,gameId=10778033190,userId=userId,serial=0,history={version=1,gameId=10778033190,userId=userId,yeti=false,storm=false},
+  journal=false,intentId=false,effect=false,outcome=false,bossSeen=false,bossDownAt=false,chestId=false,reward=false,bossChecks={},parentIntentId=false,cancelRequested=false,eventEndsAt=false,
+  stormId=false,stormWorld=false,goldenConfirmed=false}
+end
+function V.validate(raw,userId)
+ if not only(raw,fields)or raw.version~=1 or raw.gameId~=10778033190 or not integer(userId,1)or raw.userId~=userId
+  or not integer(raw.serial,0)or type(raw.bossSeen)~='boolean'or type(raw.cancelRequested)~='boolean'then return nil end
+ if raw.eventEndsAt~=false and(not finite(raw.eventEndsAt)or raw.eventEndsAt<=0)then return nil end
+ if raw.stormId~=false and not integer(raw.stormId,1)or raw.stormWorld~=false and not text(raw.stormWorld)or type(raw.goldenConfirmed)~='boolean'then return nil end
+ if(raw.stormId==false)~=(raw.stormWorld==false)then return nil end
+ local h=P.history(raw.history,userId);if not h then return nil end
+ if raw.outcome~=false and raw.outcome~='victory'and raw.outcome~='expired'and raw.outcome~='missed'then return nil end
+ if raw.bossDownAt~=false and(not finite(raw.bossDownAt)or raw.bossDownAt<=0)then return nil end
+ if raw.chestId~=false and not text(raw.chestId,512)then return nil end
+ if raw.parentIntentId~=false and not text(raw.parentIntentId,32768)then return nil end
+ if type(raw.bossChecks)~='table'or #raw.bossChecks>32 then return nil end
+ local checks,seen={},{};local n=0
+ for k,v in pairs(raw.bossChecks)do if not integer(k,1)or k>#raw.bossChecks or not text(v)or seen[v]then return nil end;seen[v]=true;n+=1 end
+ if n~=#raw.bossChecks then return nil end
+ for i,v in ipairs(raw.bossChecks)do checks[i]=v end
+ local j=false
+ if raw.journal~=false then
+  j=J.validate(raw.journal,userId,raw.intentId)
+  if not j or j.resumeMode==nil or j.preferencesKey==nil or h[j.event.kind]~=j.event.scheduledAt then return nil end
+  if raw.cancelRequested~=(j.phase=='cancelled')then return nil end
+ elseif raw.intentId~=false or raw.effect~=false or raw.outcome~=false or raw.bossSeen or raw.bossDownAt~=false
+  or raw.chestId~=false or raw.reward~=false or #checks>0 or raw.parentIntentId~=false or raw.stormId~=false or raw.stormWorld~=false or raw.goldenConfirmed then return nil end
+ if j and j.event.kind~='storm'and(raw.stormId~=false or raw.stormWorld~=false or raw.goldenConfirmed)then return nil end
+ if raw.goldenConfirmed and(raw.stormId==false or not j or raw.outcome~='victory')then return nil end
+ local effect=false
+ if raw.effect~=false then
+  local e=raw.effect
+  local cancelled=j and j.phase=='cancelled'and raw.cancelRequested==true
+  if not j or not only(e,{id=true,kind=true,targetArea=true,chestId=true,runId=true,mode=true,bossKey=true,fromArea=true,at=true,stormId=true})or not text(e.id)or not kinds[e.kind]then return nil end
+  if e.stormId~=nil and(e.kind~='storm_world'or not integer(e.stormId,1))then return nil end
+  if e.kind=='storm_world'and not integer(e.stormId,1)then return nil end
+  for _,key in ipairs({'targetArea','chestId','runId','mode','bossKey','fromArea'})do if e[key]~=nil and not text(e[key],512)then return nil end end
+  if e.at~=nil and(not finite(e.at)or e.at<=0)then return nil end
+  if e.kind=='city'and e.targetArea~='champion_city'or e.kind=='enter_yeti'and(e.targetArea~='hub_boss_arena'or j.event.kind~='yeti')then return nil end
+  if(e.kind=='storm_world'or e.kind=='home_world')and not text(e.targetArea)then return nil end
+  if e.kind=='chest'and(not text(e.chestId,512)or not cancelled and j.phase~='settling')then return nil end
+  if(e.kind=='leave'or e.kind=='enter_yeti'or e.kind=='storm_world')and not cancelled and j.phase~='departing'then return nil end
+  if e.kind=='leave'and(e.runId~=j.origin.runId or e.mode~=j.origin.mode)then return nil end
+  if(e.kind=='home_world'or e.kind=='home_move'or e.kind=='resume_mode')and not cancelled and j.phase~='returning'then return nil end
+  if e.kind=='resume_mode'and j.resumeMode=='none'then return nil end
+  if e.kind=='boss_visit'and(not cancelled and j.phase~='boss_watch'or not text(e.bossKey)or not text(e.targetArea))then return nil end
+  effect=clone(e)
+ end
+ local reward=false
+ if raw.reward~=false then
+  if not j or not only(raw.reward,{popupId=true,theme=true})or raw.chestId==false or raw.reward.theme~='HubBoss'
+   or raw.reward.popupId~='chest:'..raw.chestId or j.event.kind~='yeti'then return nil end
+  reward=clone(raw.reward)
+ end
+ if j and(j.phase=='settling'or j.phase=='boss_watch'or j.phase=='returning'or j.phase=='done')then
+  if raw.outcome==false or raw.outcome=='victory'and j.event.kind=='yeti'and raw.bossDownAt==false then return nil end
+  if raw.outcome=='victory'and j.event.kind=='storm'and not raw.goldenConfirmed then return nil end
+ end
+ return{version=1,gameId=10778033190,userId=userId,serial=raw.serial,history=h,journal=j,intentId=raw.intentId,effect=effect,
+  outcome=raw.outcome,bossSeen=raw.bossSeen,bossDownAt=raw.bossDownAt,chestId=raw.chestId,reward=reward,bossChecks=checks,parentIntentId=raw.parentIntentId,cancelRequested=raw.cancelRequested,eventEndsAt=raw.eventEndsAt,
+  stormId=raw.stormId,stormWorld=raw.stormWorld,goldenConfirmed=raw.goldenConfirmed}
+end
+return V
+
+ end)(S,J)
+ local Policy=(function(S)
+-- Native feature/window gates and current-world target policy. S is schedule policy.
+local P={}
+local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
+local function positive(n)return finite(n)and n>0 and n<=1e12 end
+local function text(s)return type(s)=='string'and #s>0 and #s<=256 end
+local function identity(kind,at)
+ if not positive(at)then return nil end
+ return S.identity({gameId=10778033190,kind=kind,scheduledAt=at,key='10778033190:'..kind..':'..tostring(at)})
+end
+local function yetiWindow(y,now)
+ if type(y)~='table'or y.known~=true or type(y.window)~='table'or y.bossId~='yeti_king'
+  or y.arena~='hub_boss_arena'or type(y.mayReturn)~='boolean'or not positive(y.doors)or not positive(y.join)then return nil end
+ local w=y.window
+ if not positive(w.opensAt)or not positive(w.closesAt)or w.opensAt>=w.closesAt then return nil end
+ local closes=y.mayReturn and w.closesAt or math.min(w.closesAt,w.opensAt+y.join)
+ return now>=w.opensAt-y.doors and now<closes and identity('yeti',w.opensAt)or nil
+end
+local function stormWindow(c,now)
+ if type(c)~='table'or c.known~=true or c.loaded~=true or c.reachable~=true or type(c.event)~='table'then return nil end
+ local e=c.event
+ if not finite(e.id)or e.id<0 or e.id%1~=0 or not text(e.worldId)or not positive(e.startsAt)
+  or not positive(e.endsAt)or e.startsAt>=e.endsAt or(c.stage~='coming'and c.stage~='standing'and c.stage~='golden')then return nil end
+ return now>=e.startsAt-60 and now<e.endsAt and identity('storm',e.startsAt)or nil
+end
+function P.candidate(o,switches,history,userId)
+ if type(o)~='table'or o.ready~=true or not positive(o.now)or type(switches)~='table'then return nil end
+ if not({overworld=true,lobby=true,raid=true,defense=true,dungeon=true,stage=true,boss=true,tower=true})[o.mode]then return nil end
+ local candidates={}
+ if switches.yeti==true then local c=yetiWindow(o.yeti,o.now);if c then candidates[#candidates+1]=c end end
+ if switches.storm==true then local c=stormWindow(o.storm,o.now);if c then candidates[#candidates+1]=c end end
+ local prepared=S.window(o.now,switches,history,userId)
+ if prepared and type(o.features)=='table'and o.features.known==true then
+  local untilAt=o.features[prepared.kind..'EndsAt']
+  local native=prepared.kind=='yeti'and o.yeti or o.storm
+  local nativePresent=type(native)=='table'and native.known==true and(prepared.kind=='yeti'and native.window~=nil or prepared.kind=='storm'and native.event~=nil)
+  -- Feature-only permission is for staging City; never for arena/world admission.
+  if not nativePresent and positive(untilAt)and untilAt>prepared.scheduledAt then candidates[#candidates+1]=prepared end
+ end
+ table.sort(candidates,function(a,b)return a.scheduledAt<b.scheduledAt end)
+ for _,c in ipairs(candidates)do if S.reserve(history,c,userId)then return c end end
+ return nil
+end
+function P.entryAllowed(o,event)
+ local e=S.identity(event)
+ if not e or type(o)~='table'or o.ready~=true or not positive(o.now)then return false end
+ local c=e.kind=='yeti'and yetiWindow(o.yeti,o.now)or e.kind=='storm'and stormWindow(o.storm,o.now)
+ return type(c)=='table'and c.key==e.key
+end
+function P.unavailable(o,event,endsAt)
+ local e=S.identity(event)
+ if not e or type(o)~='table'or not positive(o.now)then return false end
+ if positive(endsAt)and o.now>=endsAt then return true end
+ if e.kind=='yeti'then
+  local y=o.yeti
+  if type(y)~='table'or y.known~=true or type(y.mayReturn)~='boolean'or not positive(y.join)then return false end
+  local w=y.window
+  if type(w)=='table'and w.opensAt==e.scheduledAt and positive(w.closesAt)then
+   return o.now>=w.closesAt or o.area~='hub_boss_arena'and y.mayReturn==false and o.now>=e.scheduledAt+y.join
+  end
+  return w==nil and positive(y.nextAt)and y.nextAt>e.scheduledAt and y.mayReturn==false and o.now>=e.scheduledAt+y.join
+ end
+ local c=o.storm
+ if type(c)~='table'or c.known~=true or type(c.event)~='table'then return false end
+ if c.event.startsAt==e.scheduledAt and positive(c.event.endsAt)and o.now>=c.event.endsAt then return true end
+ return positive(c.event.startsAt)and c.event.startsAt>e.scheduledAt and identity('storm',c.event.startsAt)~=nil and o.now>=e.scheduledAt
+end
+function P.observedDeadline(o,event)
+ local e=S.identity(event);if not e or type(o)~='table'then return nil end
+ if e.kind=='yeti'then
+  local y=o.yeti;local w=type(y)=='table'and y.window
+  if y and y.known==true and type(w)=='table'and w.opensAt==e.scheduledAt and positive(w.closesAt)and w.closesAt>w.opensAt then return w.closesAt end
+ else
+  local c=o.storm;local w=type(c)=='table'and c.event
+  if c and c.known==true and type(w)=='table'and w.startsAt==e.scheduledAt and positive(w.endsAt)and w.endsAt>w.startsAt
+   and finite(w.id)and w.id>=0 and w.id%1==0 and text(w.worldId)then return w.endsAt end
+ end
+ return nil
+end
+function P.targets(o,event,mobsFirst)
+ local out={known=false,ids={},reason='Waiting for confirmed current event enemies.'}
+ local e=S.identity(event)
+ if not e or type(o)~='table'or o.ready~=true or o.mode~='overworld'or not positive(o.now)
+  or type(o.query)~='table'or o.query.known~=true or type(o.query.rows)~='table'or #o.query.rows>4096 then return out end
+ local bossId,giftId,goldenId
+ if e.kind=='yeti'then
+  if type(o.yeti)~='table'or o.yeti.known~=true or o.area~=o.yeti.arena or o.yeti.arena~='hub_boss_arena'
+   or o.yeti.bossId~='yeti_king'or type(o.yeti.window)~='table'or o.yeti.window.opensAt~=e.scheduledAt
+   or not positive(o.yeti.window.closesAt)or o.now<e.scheduledAt or o.now>=o.yeti.window.closesAt then return out end
+  bossId=o.yeti.bossId
+ else
+  local c=o.storm
+  if type(c)~='table'or c.loaded~=true or c.known~=true or c.reachable~=true or type(c.event)~='table'
+   or c.event.startsAt~=e.scheduledAt or o.area~=c.event.worldId or o.now<c.event.startsAt
+   or not positive(c.event.endsAt)or o.now>=c.event.endsAt or not text(c.giftId)then return out end
+  giftId=c.giftId
+  if c.stage=='golden'then if not text(c.goldenId)then return out end;goldenId=c.goldenId end
+ end
+ local bosses,minions,gifts,golden={},{},{},{}
+ local farBoss,farGift,farGolden
+ local function point(v)
+  local ok,x,y,z=pcall(function()return v.X or v.x,v.Y or v.y,v.Z or v.z end)
+  if ok and finite(x)and finite(y)and finite(z)then return{x=x,y=y,z=z}end
+ end
+ local function distant(prior,row)
+  local p=point(row.position);local home=point(o.position)
+  if not p or not home then return nil,false end
+  local d=(p.x-home.x)^2+(p.y-home.y)^2+(p.z-home.z)^2
+  if not prior or d<prior.distance then return{entity=row.entity,characterId=row.characterId,position=p,distance=d},true end
+  return prior,true
+ end
+ for _,r in ipairs(o.query.rows)do
+  if type(r)~='table'then return out end
+  if r.enemy==false or finite(r.health)and r.health<=0
+   or r.dying==true or r.knockedOut==true or r.eligible==false then continue end
+  if e.kind=='storm'and text(r.characterId)and r.characterId~=giftId and r.characterId~=goldenId then continue end
+  if r.otherWorld==true and e.kind=='yeti'and r.characterId~=bossId then continue end
+  if r.enemy~=true or type(r.otherWorld)~='boolean'or not positive(r.health)or r.dying~=false
+   or r.knockedOut~=false or r.eligible~=true or r.positionKnown~=true or not text(r.characterId)or r.entity==nil then return out end
+  if r.otherWorld then
+   local known
+   if e.kind=='yeti'then farBoss,known=distant(farBoss,r)
+   elseif r.characterId==goldenId then farGolden,known=distant(farGolden,r)
+   else farGift,known=distant(farGift,r)end
+   if not known then return out end
+  elseif e.kind=='yeti'then
+   local target=r.characterId==bossId and bosses or minions;target[r.entity]=true
+  elseif r.characterId==goldenId then golden[r.entity]=true
+  elseif r.characterId==giftId then gifts[r.entity]=true end
+ end
+ out.known=true;out.reason=nil
+ if e.kind=='storm'then
+  if next(golden)~=nil or farGolden then out.ids=golden;out.priority='golden';if next(golden)==nil then out.approach=farGolden end
+  else out.ids=gifts;out.priority='gifts';if next(gifts)==nil then out.approach=farGift end end
+ elseif mobsFirst==true and next(minions)~=nil then out.ids=minions;out.priority='minions'
+ else out.ids=bosses;out.priority='boss';if next(bosses)==nil then out.approach=farBoss end end
+ return out
+end
+function P.stormComplete(o,event,stormId,worldId)
+ local e=S.identity(event)
+ if not e or e.kind~='storm'or type(o)~='table'or o.ready~=true or o.mode~='overworld'or o.area~=worldId then return false end
+ local c=o.storm
+ return type(c)=='table'and c.known==true and c.loaded==true and c.reachable==true and type(c.event)=='table'
+  and positive(stormId)and c.event.id==stormId and c.event.worldId==worldId and c.event.startsAt==e.scheduledAt
+  and positive(o.now)and o.now>=e.scheduledAt and positive(c.event.endsAt)and o.now<c.event.endsAt
+  and type(c.progress)=='table'and c.progress.storm==stormId and c.progress.golden==true and c.goldenLeft==false
+end
+return P
+
+ end)(S)
+ local newObserver=(function()
+-- Positive native observations only. E.module returns already-loaded exports plus source identity.
+return function(E)
+ local O={}
+ local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
+ local function text(s)return type(s)=='string'and #s>0 and #s<=256 end
+ local function get(t,k)local ok,v=pcall(function()return t and t[k]end);if ok then return v end;return nil end
+ local function copy(t,keys)
+  if type(t)~='table'then return nil end
+  local out={};for _,k in ipairs(keys)do out[k]=get(t,k)end;return out
+ end
+ function O.observe(withTargets)
+  local o={ready=false,yeti={known=false},storm={known=false},features={known=false},native={},query={known=false,rows={}},sources={}}
+  if E.gameId~=10778033190 then return o end
+  local ok,c=pcall(E.context);if not ok or type(c)~='table'then return o end
+  o.character,o.root,o.epoch,o.mode,o.rawArea,o.userId=c.character,c.root,c.epoch,c.mode,c.rawArea,c.userId
+  o.runKnown,o.runId,o.activityId,o.resultStatus=c.runKnown,c.runId,c.activityId,c.resultStatus
+  o.native.canReturnLobby=c.canReturnLobby
+  local function now()local known,n=pcall(E.serverNow);return known and finite(n)and n>0 and n or nil end
+  o.now=now()
+  local modules={}
+  for _,name in ipairs({'Packages.Fusion','Config.HubBoss','Shared.HubBoss','Client.services.ClientHubBossState',
+   'Client.services.ClientCandyStormState','Config.CandyStorm','Client.services.ClientDataService','Client.services.ClientLiveEventService',
+   'Config.LiveEvents','Config.OverworldMode','Client.services.ClientMatchResultsService','Client.services.ClientTeleportTransitionService',
+   'Client.services.ClientOverworldTravelService','Client.services.ClientPresentationService','Client.services.ClientUIService.UIGlobals'})do
+   local known,value,source=pcall(E.module,name)
+   if known and type(value)=='table'and source~=nil then modules[name]=value;o.sources[name]=source end
+  end
+  local fusion=modules['Packages.Fusion']
+  local function peek(service,key)
+   local state=get(service,key)
+   if state==nil or type(fusion)~='table'or type(fusion.peek)~='function'then return nil,false end
+   local known,value=pcall(fusion.peek,state)
+   if not known then return nil,false end
+   return value,true
+  end
+  local world=modules['Config.OverworldMode']
+  if c.rawArea=='champion_city'or c.rawArea=='hub_boss_arena'then o.area=c.rawArea
+  elseif type(world)=='table'and text(c.rawArea)then
+   local value
+   for _,method in ipairs({'getWorld','getWorldByMapId'})do
+    if type(world[method])=='function'then local known,row=pcall(world[method],c.rawArea);if known and type(row)=='table'and text(row.id)then value=row.id;break end end
+   end
+   o.area=value
+  end
+  local cfg,shared,y=modules['Config.HubBoss'],modules['Shared.HubBoss'],modules['Client.services.ClientHubBossState']
+  local window,wKnown=peek(y,'Window');local mayReturn,mKnown=peek(y,'MayReturn');local nextAt=peek(y,'NextAt')
+  if type(cfg)=='table'and type(shared)=='table'then
+   o.yeti={known=wKnown and mKnown and type(mayReturn)=='boolean',window=copy(window,{'opensAt','closesAt'}),
+    mayReturn=mayReturn,nextAt=nextAt,bossId=cfg.BOSS_ID,arena=shared.ARENA_ID,mapId=cfg.MAP_ID,doors=cfg.DOORS_SECONDS,join=cfg.JOIN_SECONDS}
+  end
+  local s,scfg=modules['Client.services.ClientCandyStormState'],modules['Config.CandyStorm']
+  local event,eventKnown=peek(s,'Storm');local stage,stageKnown=peek(s,'Stage')
+  local loaded=peek(s,'Loaded');local reachable=peek(s,'Reachable');local giftsLeft=peek(s,'GiftsLeft');local goldenLeft=peek(s,'GoldenLeft')
+  local playerData=modules['Client.services.ClientDataService'];local progress=peek(get(playerData,'Fusion'),'CandyStorm')
+  o.storm={known=eventKnown and stageKnown,event=copy(event,{'id','worldId','startsAt','endsAt'}),stage=stage,loaded=loaded,
+   reachable=reachable,giftsLeft=giftsLeft,goldenLeft=goldenLeft,progress=copy(progress,{'storm','gifts','golden','welcomed'})}
+  if type(scfg)=='table'and type(event)=='table'and text(event.worldId)then
+   for _,entry in ipairs({{'characterFor','giftId'},{'goldenCharacterFor','goldenId'}})do
+    if type(scfg[entry[1]])=='function'then local known,value=pcall(scfg[entry[1]],event.worldId);if known and text(value)then o.storm[entry[2]]=value end end
+   end
+   o.storm.goldenAt=scfg.GOLDEN_AT_SECONDS
+  end
+  local running,rKnown=peek(modules['Client.services.ClientLiveEventService'],'Running');local catalog=modules['Config.LiveEvents']
+  if rKnown and type(running)=='table'and #running<=128 and type(catalog)=='table'and type(catalog.get)=='function'and o.now then
+   local f={known=true}
+   for _,row in ipairs(running)do
+    if type(row)~='table'or not text(row.id)or not finite(row.ends_at)or row.starts_at~=nil and not finite(row.starts_at)then f.known=false;break end
+    local known,def=pcall(catalog.get,row.id)
+    if not known or type(def)~='table'or type(def.effects)~='table'then f.known=false;break end
+    if row.ends_at>o.now and(row.starts_at==nil or row.starts_at<=o.now)then
+     for _,entry in ipairs({{'hub_boss','yetiEndsAt'},{'candy_storm','stormEndsAt'}})do
+      local weight=def.effects[entry[1]];if finite(weight)and weight>0 then f[entry[2]]=math.max(f[entry[2]]or 0,row.ends_at)end
+     end
+    end
+   end
+   o.features=f
+  end
+  o.native.canLeave=peek(modules['Client.services.ClientMatchResultsService'],'CanLeaveMatch')
+  o.native.departureActive=peek(modules['Client.services.ClientTeleportTransitionService'],'Active')
+  o.native.travelBusy=peek(modules['Client.services.ClientOverworldTravelService'],'Busy')
+  o.native.inputSuppressed=peek(modules['Client.services.ClientPresentationService'],'GameplayInputSuppressed')
+  o.native.window,o.native.windowKnown=peek(modules['Client.services.ClientUIService.UIGlobals'],'CurrentWindowId')
+  if withTargets then
+   local C,ecs=E.components,E.ecs
+   if type(C)=='table'and C.Team~=nil and type(ecs)=='table'and type(ecs.query)=='function'then
+    local complete=true
+    local known=pcall(function()
+     local count=0
+     for ent,team in ecs:query(C.Team)do
+      count+=1;if count>4096 then complete=false;break end
+      if type(team)~='string'then complete=false;continue end
+      local t=team:lower();if t~='enemy'and t~='hostile'and t~='monster'then continue end
+      local function field(key,has)
+       if C[key]==nil then return nil end
+       local read,value=pcall(function()if has then return ecs:has(ent,C[key])end;return ecs:get(ent,C[key])end)
+       if not read then return nil end
+       if has and type(value)~='boolean'then return nil end
+       return value
+      end
+      local pos=field('Position');local posOK,isPos=pcall(E.isPosition,pos)
+      local allowed,allowKnown
+      if type(E.eligible)=='function'then local read,a,k=pcall(E.eligible,ent);if read then allowed,allowKnown=a,k end end
+      if allowKnown~=true then allowed=nil end
+      o.query.rows[#o.query.rows+1]={entity=ent,characterId=field('Character'),enemy=true,health=field('CurrentHealth'),
+       otherWorld=field('OtherWorld',true),dying=field('Dying',true),knockedOut=field('KnockedOut',true),
+       position=pos,positionKnown=posOK and isPos==true,eligible=allowed}
+     end
+    end)
+    o.query.known=known and complete
+   end
+  end
+  local fresh,after=pcall(E.context)
+  local same=fresh and type(after)=='table'and after.character==o.character and after.root==o.root
+   and after.mode==o.mode and after.rawArea==o.rawArea and after.epoch==o.epoch and after.userId==o.userId
+   and after.runKnown==o.runKnown and after.runId==o.runId and after.resultStatus==o.resultStatus and after.activityId==o.activityId
+  if same and type(E.moduleCurrent)=='function'then
+   for name,source in pairs(o.sources)do local known,current=pcall(E.moduleCurrent,name,source);if not known or current~=true then same=false;break end end
+  end
+  o.position=same and copy(after.position,{'x','y','z'})or nil
+  o.ready=same and c.ready==true and after.ready==true and o.now~=nil or false
+  o.now=now()
+  if not o.now then o.ready=false end
+  return o
+ end
+ return O
+end
+
+ end)()
+ local newStore=(function()
+-- File-only serialized CAS/readback writer. Native spawn is not a combat-owned task.
+return function(E)
+ local Q={serial=nil}
+ local function integer(n)return type(n)=='number'and n==n and n>0 and n<=1e12 and n%1==0 end
+ local scoped=E.gameId==10778033190 and integer(E.userId)and type(E.box)=='table'
+ Q.filename=scoped and string.format('cosmic_events_v1_%d_%d.json',E.gameId,E.userId)or nil
+ local key=Q.filename and'__COSMIC_EVENT_IO_'..Q.filename or nil
+ local function current(fn)local ok,v=pcall(fn);return ok and v==true end
+ local function same(a,b,depth)
+  if type(a)~=type(b)then return false end
+  if type(a)~='table'then return a==b end
+  if depth>12 then return false end
+  for k,v in pairs(a)do if not same(v,b[k],depth+1)then return false end end
+  for k in pairs(b)do if a[k]==nil then return false end end
+  return true
+ end
+ local function valid(value)local ok,r=pcall(E.validate,value);return ok and r or nil end
+ local function readDisk()
+  if not scoped or type(E.isfile)~='function'or type(E.readfile)~='function'or type(E.decode)~='function'then return'unavailable'end
+  local known,exists=pcall(E.isfile,Q.filename)
+  if not known or type(exists)~='boolean'then return'unavailable'end
+  if not exists then
+   local ok,empty=pcall(E.empty)
+   return ok and valid(empty)and'missing'or'unavailable',ok and valid(empty)or nil
+  end
+  local read,body=pcall(E.readfile,Q.filename)
+  if not read or type(body)~='string'then return'unavailable'end
+  if #body>262144 then return'corrupt'end
+  local parsed,value=pcall(E.decode,body)
+  if not parsed then return'corrupt'end
+  local record=valid(value);if not record then return'corrupt'end
+  return'ok',record
+ end
+ function Q.load()
+  if not scoped or E.box[key]~=nil then return'unavailable'end
+  local status,value=readDisk()
+  if status=='missing'then Q.serial=-1 elseif status=='ok'then Q.serial=value.serial else Q.serial=nil end
+  return status,value
+ end
+ function Q.save(raw,owns)
+  if not scoped or Q.serial==nil or E.box[key]~=nil or type(owns)~='function'or not current(owns)
+   or type(E.writefile)~='function'or type(E.spawnNative)~='function'or type(E.encode)~='function'then return nil end
+  local record=valid(raw)
+  if not record or record.serial~=Q.serial+1 then return nil end
+  local expected=Q.serial;local lease={};E.box[key]=lease
+  local job={state='pending'}
+  local launched=pcall(E.spawnNative,function()
+   local ok,reason=pcall(function()
+    if not current(owns)then return'obsolete'end
+    local status,before=readDisk()
+    if status~='missing'and status~='ok'then return'failed'end
+    local diskSerial=status=='missing'and-1 or before.serial
+    if diskSerial~=expected then return'conflict'end
+    local body=E.encode(record)
+    if type(body)~='string'or #body>262144 then return'failed'end
+    local encoded=valid(E.decode(body))
+    if not encoded or not same(record,encoded,0)then return'failed'end
+    if not current(owns)then return'obsolete'end
+    local written=E.writefile(Q.filename,body)
+    if written==false then return'failed'end
+    local echo=E.readfile(Q.filename)
+    if echo~=body then return'failed'end
+    local decoded=valid(E.decode(echo))
+    if not decoded or not same(record,decoded,0)then return'failed'end
+    if not current(owns)then return'obsolete'end
+    job.value=decoded;return'saved'
+   end)
+   job.state=ok and reason or'failed'
+   if job.state=='saved'then Q.serial=record.serial else Q.serial=nil end
+   if E.box[key]==lease then E.box[key]=nil end
+  end)
+  if not launched then
+   job.state='failed';Q.serial=nil
+   if E.box[key]==lease then E.box[key]=nil end
+  end
+  return job
+ end
+ return Q
+end
+
+ end)()
+ local newController=(function(S,J,A,V,Policy)
+-- Coordinator only; native effects enter through write-ahead owned ports.
+return function(E)
+ local C={};local state={body=nil,commit=nil,dispatchId=nil,effectJob=nil,held=false,claiming=false,uncertain=false,reconciling=true,preempting=false,session=E.sessionId or E.id()}
+ local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
+ local function text(s)return type(s)=='string'and #s>0 and #s<=256 end
+ local function call(fn,...)if type(fn)~='function'then return nil end;local ok,a,b=pcall(fn,...);if ok then return a,b end;return nil end
+ local function alive()return call(E.scopeAlive)==true end
+ local function status(message)call(E.status,message)end
+ local function copy()return state.body and V.validate(state.body,E.userId)end
+ local function terminal(j)return not j or j==false or j.phase=='done'or j.phase=='cancelled'end
+ local function ack(j,kind)return J.advance(j,{userId=j.userId,intentId=j.intentId,session=j.session,revision=j.revision,eventKey=j.event.key,kind=kind,confirmed=true})end
+ local function preferenceStatus(j)
+  local enabled=call(E.enabled);local pref=call(E.settings)
+  if type(enabled)=='table'and enabled[j.event.kind]==false then return'changed'end
+  if type(pref)=='table'and type(pref.key)=='string'and pref.key~=j.preferencesKey then return'changed'end
+  if type(pref)=='table'and finite(pref.revision)and pref.revision~=j.revision then return'changed'end
+  if type(enabled)~='table'or enabled[j.event.kind]~=true or type(pref)~='table'
+   or type(pref.key)~='string'or not finite(pref.revision)then return'unknown'end
+  return'current'
+ end
+ function C.body()return copy()end
+ function C.owner(effectId)
+  local id=state.body and state.body.intentId
+  return function()
+   local b=state.body;local j=b and b.journal
+   if not alive()or state.preempting or not id or id==false or not j or j==false or b.intentId~=id or b.cancelRequested or terminal(j)then return false end
+   if preferenceStatus(j)~='current'then return false end
+   return effectId==nil or type(b.effect)=='table'and b.effect.id==effectId
+  end
+ end
+ function C.blocking()
+  if state.reconciling or state.claiming or state.uncertain then return true end
+  local b=state.body
+  return b~=nil and b.journal~=false and(not terminal(b.journal)or b.effect~=false)
+ end
+ function C.fighting()local b=state.body;return b~=nil and b.journal~=false and b.journal.phase=='event'and C.owner()()end
+ function C.bossEligible()local b=state.body;return b~=nil and b.journal~=false and b.journal.phase=='boss_watch'and not b.cancelRequested and C.owner()()end
+ function C.requestCancel()local b=state.body;if b and b.journal~=false and not terminal(b.journal)then state.forceCancel=true end end
+ local function commit(next,dispatchId,cancel,resetHold)
+  if state.commit then return false end
+  local before=state.body;next.serial=before and before.serial+1 or 0
+  local desired=V.validate(next,E.userId);if not desired then status('Event continuation is invalid; actions paused.');return false end
+  local function owns()
+   if not alive()or state.body~=before then return false end
+   if cancel or desired.journal==false then return true end
+   local pref=call(E.settings);local enabled=call(E.enabled);local j=desired.journal
+   return type(pref)=='table'and pref.key==j.preferencesKey and pref.revision==j.revision
+    and type(enabled)=='table'and enabled[j.event.kind]==true
+  end
+  local job=E.store.save(desired,owns)
+  if not job then status('Waiting for Event continuation storage.');return false end
+  state.commit={job=job,dispatchId=dispatchId,resetHold=resetHold};return true
+ end
+ local function load()
+  local mode,value=E.store.load()
+  if mode=='missing'then
+   if state.uncertain or state.held then status('Event continuation disappeared while an action was unsettled; waiting for verified recovery.');return false end
+   state.claiming=false;return commit(value,nil,true)
+  elseif mode=='ok'then
+   state.body=value;state.dispatchId=nil;state.effectJob=nil;state.held=false;state.uncertain=false;state.reconciling=false;state.preempting=false
+   if value.journal~=false then call(E.adoptRevision,value.journal.revision,value.journal.preferencesKey)end
+   return true
+  end
+  status(mode=='corrupt'and'Event continuation is unreadable; automatic event actions paused.'or'Waiting for Event continuation storage.')
+  return false
+ end
+ local function effect(kind,o,fields)
+  local b=copy();if not b or b.effect~=false then return false end
+  local e={id=E.id(),kind=kind,at=o.now,fromArea=o.area}
+  for k,v in pairs(fields or{})do e[k]=v end
+  if kind=='enter_yeti'and o.yeti and o.yeti.window then b.eventEndsAt=o.yeti.window.closesAt end
+  if kind=='storm_world'and o.storm and o.storm.event then b.eventEndsAt=o.storm.event.endsAt end
+  b.effect=e
+  if commit(b,e.id)then return true end
+  return false
+ end
+ local function completedEffect(o,receipt)
+  local b=copy();local e=b and b.effect
+  if type(e)~='table'then return false end
+  if e.kind=='chest'then
+   if type(receipt)~='table'or receipt.theme~='HubBoss'or receipt.popupId~='chest:'..e.chestId then return false end
+   b.chestId=e.chestId;b.reward={theme=receipt.theme,popupId=receipt.popupId}
+  elseif e.kind=='boss_visit'then
+   if type(receipt)~='table'or receipt.bossKey~=e.bossKey then return false end
+   if not table.find(b.bossChecks,e.bossKey)then b.bossChecks[#b.bossChecks+1]=e.bossKey end
+  elseif receipt~=true then return false end
+  b.effect=false
+  if not b.cancelRequested then
+   if e.kind=='storm_world'then b.stormId=e.stormId;b.stormWorld=e.targetArea end
+   if e.kind=='enter_yeti'or e.kind=='storm_world'then b.journal=ack(b.journal,'event_arrived')
+   elseif e.kind=='resume_mode'then b.journal=ack(b.journal,'origin_restored')end
+  end
+  if not b.journal then return false end
+  state.effectJob=nil;return commit(b,nil,b.cancelRequested)
+ end
+ local function pending(o)
+  local b=state.body;local e=b.effect
+  if b.cancelRequested and e.kind=='boss_visit'and call(E.bossReleased)==true then
+   local next=copy();next.effect=false;state.effectJob=nil;commit(next,nil,true);return true
+  end
+  if state.dispatchId==e.id then
+   local owner=C.owner(e.id)
+   if not owner()then return true end
+   state.dispatchId=nil
+   state.effectJob=call(E.begin,e,owner,o)or{state='unknown'}
+  end
+  if state.effectJob then call(E.poll,e,state.effectJob,C.owner(e.id),o)end
+  if state.effectJob and state.effectJob.state=='unsent'then
+   local next=copy();next.effect=false;state.effectJob=nil;commit(next,nil,next.cancelRequested);return true
+  end
+  local receipt=call(E.receipt,e,o)
+  if receipt and completedEffect(o,receipt)then return true end
+  status(b.cancelRequested and'Event canceled; waiting for the previous native action to settle.'or'Waiting for native '..e.kind..' confirmation.')
+  return true
+ end
+ local function cancel()
+  local b=copy();if not b or b.journal==false then return end
+  if not b.cancelRequested then
+   call(E.abort,b.effect)
+   if type(b.effect)=='table'and state.dispatchId==b.effect.id then b.effect=false;state.dispatchId=nil end
+   b.cancelRequested=true;b.journal=ack(b.journal,'cancel')
+   if b.journal then commit(b,nil,true)end
+  end
+ end
+ local function advance(kind,fields)
+  local b=copy();for k,v in pairs(fields or{})do b[k]=v end
+  b.journal=ack(b.journal,kind)
+  if b.journal then return commit(b)end
+  return false
+ end
+ local function admit(o,candidate)
+  local b=copy();local pref=call(E.settings);local origin=call(E.origin,o)
+  if not b or b.effect~=false or not terminal(b.journal)or type(pref)~='table'or not origin then return end
+  local owner={userId=E.userId,nonce=E.id(),session=state.session,revision=pref.revision,resumeMode=pref.mode or'none',preferencesKey=pref.key}
+  local transaction=A.admit(candidate,b.history,{known=true,released=call(E.actionsReleased,o)==true,record=b.journal,intentId=b.journal~=false and b.intentId or nil},owner,origin)
+  if not transaction then return end
+  local next=V.empty(E.userId);next.history=transaction.history;next.journal=transaction.journal;next.intentId=transaction.intentId
+  local native=candidate.kind=='yeti'and o.yeti or o.storm
+  next.eventEndsAt=native and(candidate.kind=='yeti'and native.window and native.window.closesAt or candidate.kind=='storm'and native.event and native.event.endsAt)or false
+  state.claiming=true
+  if not commit(next)then state.claiming=false end
+ end
+ local function handoff(o)
+  local b=state.body;local j=b.journal
+  if j.phase~='boss_watch'or b.cancelRequested then return false end
+  if preferenceStatus(j)~='current'then return false end
+  local c=Policy.candidate(o,call(E.enabled),b.history,E.userId)
+  if state.preempting and not c then
+   call(E.closeBossPass,b.effect)
+   if call(E.bossReleased)~=true then status('The hourly admission closed; waiting for the old boss request to release.');return true end
+   state.preempting=false
+   if type(b.effect)=='table'and b.effect.kind=='boss_visit'then
+    local next=copy();next.effect=false;state.effectJob=nil;state.dispatchId=nil
+    commit(next);return true
+   end
+  end
+  if not c or c.key==j.event.key or b.effect~=false and b.effect.kind~='boss_visit'then return false end
+  state.preempting=true
+  call(E.closeBossPass,b.effect)
+  if call(E.bossReleased)~=true then status('Hourly event ready; waiting for the previous boss visit to release.');return true end
+  local next=V.empty(E.userId)
+  next.history=S.reserve(b.history,c,E.userId)
+  next.journal=J.create(c,{userId=E.userId,nonce=E.id(),session=j.session,revision=j.revision,resumeMode=j.resumeMode,preferencesKey=j.preferencesKey},j.origin)
+  if not next.history or not next.journal then status('Event handoff scope is unconfirmed.');return true end
+  next.intentId=next.journal.intentId;next.parentIntentId=b.intentId
+  local native=c.kind=='yeti'and o.yeti or o.storm
+  next.eventEndsAt=native and(c.kind=='yeti'and native.window and native.window.closesAt or c.kind=='storm'and native.event and native.event.endsAt)or false
+  state.claiming=true
+  if not commit(next,nil,false,true)then state.claiming=false end
+  return true
+ end
+ function C.tick(o)
+  if not alive()then return end
+  if state.commit then
+   local pendingCommit=state.commit;local job=pendingCommit.job
+   if job.state=='pending'then status('Saving Event continuation before native action.');return end
+   state.commit=nil;state.claiming=false
+   if job.state=='saved'then
+    state.body=job.value;state.dispatchId=pendingCommit.dispatchId;state.uncertain=false;state.reconciling=false;state.preempting=false
+    if pendingCommit.resetHold then state.held=false;state.effectJob=nil end
+   else
+    state.uncertain=state.held or state.body~=nil and state.body.journal~=false
+    state.body=nil;state.dispatchId=nil;state.effectJob=nil;status('Event save was not confirmed; rechecking continuation.');return
+   end
+  end
+  if not state.body then load();return end
+  local b=state.body;local j=b.journal
+  if j==false or terminal(j)and b.effect==false then
+   if state.held then call(E.release);state.held=false end
+   local c=Policy.candidate(o,call(E.enabled),b.history,E.userId)
+   if c then admit(o,c)else status('Event automation waiting for the next enabled event.')end
+   return
+  end
+  if not state.held then call(E.suspend,j,C.owner());state.held=true end
+  local prefStatus=preferenceStatus(j)
+  if not b.cancelRequested and(state.forceCancel or prefStatus=='changed')then state.forceCancel=nil;state.preempting=false;cancel();return end
+  if not b.cancelRequested and prefStatus=='unknown'then status('Event settings are unconfirmed; actions paused.');return end
+  if handoff(o)then return end
+  if b.effect~=false then pending(o);return end
+  if b.cancelRequested then if state.held then call(E.release);state.held=false end;return end
+  if type(o)~='table'or o.ready~=true then status('Waiting for confirmed player and game readiness.');return end
+  local deadline=Policy.observedDeadline(o,j.event)
+  if deadline and b.eventEndsAt~=deadline then local next=copy();next.eventEndsAt=deadline;commit(next);return end
+  if j.phase=='reserved'then
+   if call(E.actionsReleased,o)~=true then status('Waiting for the previous automation request to settle.');return end
+   advance('departure_requested');return
+  elseif j.phase=='departing'then
+   if Policy.unavailable(o,j.event,b.eventEndsAt)then advance('event_unavailable',{outcome='missed'});return end
+   if o.mode~='overworld'then
+    if o.runKnown==true and o.runId==j.origin.runId and o.native and(o.native.canLeave==true or o.native.canReturnLobby==true)then effect('leave',o,{runId=j.origin.runId,mode=j.origin.mode})
+    else status('Waiting for native instance leave readiness.')end
+   elseif o.area~='champion_city'then
+    if o.area then effect('city',o,{targetArea='champion_city'})else status('Current overworld is unconfirmed.')end
+   elseif Policy.entryAllowed(o,j.event)then
+    if j.event.kind=='yeti'then effect('enter_yeti',o,{targetArea='hub_boss_arena'})
+    else effect('storm_world',o,{targetArea=o.storm.event.worldId,stormId=o.storm.event.id})end
+   else status('Waiting for native event admission and destination.')end
+   return
+  elseif j.phase=='event'then
+   if j.event.kind=='storm'and Policy.stormComplete(o,j.event,b.stormId,b.stormWorld)then
+    advance('event_complete',{outcome='victory',goldenConfirmed=true});return
+   end
+   if j.event.kind=='yeti'then
+    if o.area=='hub_boss_arena'and o.query and o.query.known==true then
+     for _,row in ipairs(o.query.rows)do
+      if row.enemy==true and row.characterId=='yeti_king'and row.otherWorld==false and finite(row.health)and row.health<=0 and row.dying==true then
+       advance('event_complete',{outcome='victory',bossDownAt=o.now});return
+      end
+     end
+    end
+   end
+   if b.eventEndsAt~=false and finite(o.now)and o.now>=b.eventEndsAt then advance('event_complete',{outcome='expired'});return end
+   status(j.event.kind=='yeti'and'Yeti arena active; waiting for eligible event enemies.'or'Storm active; regular presents remain eligible after fifteen.')
+   return
+  elseif j.phase=='settling'then
+   if j.event.kind=='yeti'and b.outcome=='victory'and b.reward==false then
+    local received=call(E.existingChestReward,o,j)
+    if type(received)=='table'and text(received.id)and received.theme=='HubBoss'and received.popupId=='chest:'..received.id
+     and finite(received.at)and received.at>=j.event.scheduledAt and received.at<=o.now then
+     local next=copy();next.chestId=received.id;next.reward={theme=received.theme,popupId=received.popupId};commit(next);return
+    end
+    local chest=call(E.chest,o,j)
+    if type(chest)=='table'and text(chest.id)then effect('chest',o,{chestId=chest.id})else status('Waiting for the eligible native Yeti victory chest.')end
+    return
+   end
+   if call(E.rewardClear,o,C.owner())==true then advance('rewards_settled')else status('Waiting for native Event rewards to settle.')end
+   return
+  elseif j.phase=='boss_watch'then
+   if o.mode~='overworld'then status('Waiting for the native overworld before Boss Watch.');return end
+   if o.area~='champion_city'then effect('city',o,{targetArea='champion_city'});return end
+   local next=call(E.bossNext,o,b.bossChecks,C.owner())
+   if next==false and call(E.bossReleased)==true then advance('boss_pass_complete')
+   elseif type(next)=='table'and text(next.key)and text(next.worldId)then effect('boss_visit',o,{bossKey=next.key,targetArea=next.worldId})
+   else status('Waiting for the selected post-event Boss Watch checks.')end
+   return
+  elseif j.phase=='returning'then
+   if j.origin.mode=='overworld'then
+    if o.mode~='overworld'then status('Waiting for the native overworld to restore the farming point.');return end
+    if o.area~=j.origin.world then effect('home_world',o,{targetArea=j.origin.world});return end
+    local p,h=o.position,j.origin.position
+    if type(p)~='table'or not finite(p.x)or not finite(p.y)or not finite(p.z)then status('Saved-point return position is unconfirmed.');return end
+    if(p.x-h.x)^2+(p.y-h.y)^2+(p.z-h.z)^2>36 then effect('home_move',o);return end
+    if j.resumeMode=='none'or call(E.workerRestored,j.resumeMode,o)==true then advance('origin_restored');return end
+   else
+    if call(E.modeRestored,j,o)==true then advance('origin_restored');return end
+    if o.mode~='overworld'or o.area~='champion_city'then status('Waiting for Champion City before restarting the prior mode.');return end
+    if call(E.prepareResume,o,j)~=true then status('Waiting for the prior native run receipt to retire.');return end
+   end
+   effect('resume_mode',o,{mode=j.resumeMode});return
+  end
+ end
+ return C
+end
+
+ end)(S,J,A,V,Policy)
+ local newNative=(function(Policy)
+-- Calls only the current native services. Native launch acknowledgements are not arrivals.
+return function(E)
+ local N={};local jobs={}
+ local function call(fn,...)if type(fn)~='function'then return nil end;local ok,a,b=pcall(fn,...);if ok then return a,b end;return nil end
+ local function text(v)return type(v)=='string'and #v>0 and #v<=256 end
+ local function clear(o)return type(o)=='table'and o.ready==true and o.userId==E.userId and type(o.native)=='table'
+  and o.native.departureActive==false and o.native.travelBusy==false and o.native.inputSuppressed==false end
+ local function snapshot()return call(E.observe)end
+ local function same(o,old)return type(o)=='table'and o.ready==true and o.userId==E.userId and o.character==old.character
+  and o.root==old.root and o.epoch==old.epoch and o.mode==old.mode and o.area==old.area end
+ function N.abort(e)local j=type(e)=='table'and jobs[e.id];if j then j.cancelled=true;if not j.attempted then j.state='unsent'end end;call(E.delegatedAbort,e)end
+ function N.begin(e,owner,o)
+  if type(e)~='table'or type(owner)~='function'or owner()~=true or type(o)~='table'or o.ready~=true or o.userId~=E.userId then return{state='unsent'}end
+  if e.kind=='boss_visit'or e.kind=='resume_mode'or e.kind=='home_move'then return call(E.delegatedBegin,e,owner,o)or{state='unknown'}end
+  local j={state='pending',attempted=false,cancelled=false};jobs[e.id]=j
+  local service,source,name,method
+  if e.kind=='leave'then name='Client.services.ClientTeleportTransitionService';method='Depart'
+  elseif e.kind~='chest'then name='Client.services.ClientOverworldTravelService';method='Trip'end
+  if name then service,source=call(E.module,name);if type(service)~='table'or type(service[method])~='function'or not source then j.state='unsent';return j end end
+  -- Capture identities, never a stale readiness result or opaque departure token.
+  local before={character=o.character,root=o.root,epoch=o.epoch,mode=o.mode,area=o.area}
+  local bindings={};for key,value in pairs(o.sources or{})do bindings[key]=value end
+  local terminalLeave=e.kind=='leave'and(o.resultStatus=='victory'or o.resultStatus=='defeat')and o.native.canReturnLobby==true
+  local function current(covered)
+   if j.cancelled or call(owner)~=true then return nil end
+   local fresh=snapshot();if not same(fresh,before)then return nil end
+   for key,value in pairs(bindings)do if call(E.moduleCurrent,key,value)~=true then return nil end end
+   if name and call(E.moduleCurrent,name,source)~=true then return nil end
+   if not covered and not clear(fresh)and not(terminalLeave and fresh.native.canReturnLobby==true and fresh.native.departureActive==false and fresh.native.travelBusy==false)then return nil end
+   if e.kind=='leave'and(fresh.runKnown~=true or fresh.runId~=e.runId
+    or terminalLeave and(fresh.resultStatus~=o.resultStatus or fresh.native.canReturnLobby~=true)
+    or not terminalLeave and fresh.native.canLeave~=true)then return nil end
+   if e.kind=='storm_world'and call(E.stormCurrent,fresh,e)~=true then return nil end
+   return fresh
+  end
+  local function send(remoteName,invoke,args,covered)
+   if not current(covered)then if not j.attempted then j.state='unsent'end;return nil end
+   local remote=call(E.remote,remoteName)
+   if remote==nil or call(E.remoteCurrent,remoteName,remote)~=true or not current(covered)then j.state='unsent';return nil end
+   j.attempted=true;j.state='unknown'
+   local returned=table.pack(pcall(function()if invoke then return remote:InvokeServer(table.unpack(args))else return remote:FireServer(table.unpack(args))end end))
+   if returned[1]then j.state='sent';return table.unpack(returned,2,returned.n)end
+   return nil,'Event request could not be confirmed.'
+  end
+  local function chestRow()
+   local row=call(E.chest,e.chestId)
+   if type(row)~='table'or row.known~=true or row.id~=e.chestId or row.worldId~='hub_boss_arena'or o.area~='hub_boss_arena'
+    or row.free~=true or row.keyRequired~=false or row.claimable~=true or row.eligible~=true or row.identity==nil or row.position==nil then return nil end
+   return row
+  end
+  call(E.spawn,function()
+   if not current(false)then j.state='unsent';return end
+   if e.kind~='chest'and type(E.prepare)=='function'and(call(E.prepare,e,owner,o)~=true or not current(false))then j.state='unsent';return end
+   if e.kind=='chest'then
+    local row=chestRow();if not row then j.state='unsent';return end
+    local identity=row.identity
+    local moved=call(E.move,row.position,function()return current(false)~=nil end)
+    local after=chestRow()
+    if moved~=true or not after or after.identity~=identity or not current(false)then j.state='unsent';return end
+    send('OpenChest',false,{e.chestId},false);return
+   end
+   local launch
+   if e.kind=='leave'then
+    launch=call(service.Depart,{kind=terminalLeave and'vote'or'leave',uncovered=true,
+     destination=terminalLeave and{gamemodeId='overworld',activityId='champion_city',userIds={E.userId}}or nil,send=function(token)
+     -- Native owns token creation and coverage; the same current run still owns the request.
+     if token==nil then j.state='unsent';return end
+     if terminalLeave then send('MatchResults_SetVote',false,{'lobby',token},true)else send('MatchResults_LeaveRun',false,{token},true)end
+    end,onRefused=function()if not j.attempted then j.cancelled=true;j.state='unsent'end end})
+   elseif e.kind=='enter_yeti'then
+    local allowed=call(E.entryAllowed,snapshot())
+    if allowed~=true then j.state='unsent';return end
+    launch=call(service.Trip,'hub_boss_arena',function()
+     if call(E.entryAllowed,snapshot())~=true then j.state='unsent';return end
+     return send('HubBoss_Enter',true,{},true)
+    end)
+   elseif(e.kind=='city'or e.kind=='storm_world'or e.kind=='home_world')and text(e.targetArea)then
+    launch=call(service.Trip,e.targetArea,function()return send('Overworld_Travel',true,{e.targetArea},true)end)
+   else j.state='unsent';return end
+   if launch==false and not j.attempted then j.cancelled=true;j.state='unsent'
+   elseif launch==nil and not j.attempted then j.state='unknown'end
+  end)
+  return j
+ end
+ function N.poll(e,j,owner,o)
+  if e.kind=='boss_visit'or e.kind=='resume_mode'or e.kind=='home_move'then call(E.delegatedPoll,e,j,owner,o);return end
+  if call(owner)~=true then j.cancelled=true;if not j.attempted then j.state='unsent'end end
+  call(E.delegatedPoll,e,j,owner,o)
+ end
+ function N.receipt(e,o)
+  if type(e)~='table'or type(o)~='table'or o.ready~=true or o.userId~=E.userId then return nil end
+  if e.kind=='boss_visit'or e.kind=='resume_mode'or e.kind=='home_move'then return call(E.delegatedReceipt,e,o)end
+  if e.kind=='chest'then
+   local r=call(E.receipt,e.chestId)
+   local since=call(E.receiptFloor,e);if type(since)~='number'then since=e.at end
+   if type(r)=='table'and r.theme=='HubBoss'and r.popupId=='chest:'..e.chestId and type(r.at)=='number'and r.at<math.huge and type(since)=='number'and r.at>=since then
+    return{theme=r.theme,popupId=r.popupId}
+   end
+   return nil
+  end
+  if not clear(o)or o.mode~='overworld'then return nil end
+  if e.kind=='leave'then return o.area=='champion_city'and true or nil end
+  if o.area==e.targetArea then return true end
+  return nil
+ end
+ return N
+end
+
+ end)(Policy)
+ local newOwnership=(function()
+-- Coroutine-scoped permits propagate only to our scheduled descendants.
+return function(E)
+ local F={proxy={Value=true},bossActive=false,resumeMode=nil};local permits=setmetatable({},{__mode='k'})
+ local function controller()return E.controller()end
+ function F.blocking()local c=controller();return c and c.blocking()==true or false end
+ function F.allowedMode(mode)
+  local c=controller()
+  if not F.blocking()then return mode~='event'and mode~='watch'end
+  if mode=='event'then return true end
+  if mode=='watch'then return F.bossActive==true and c.bossEligible()==true end
+  return F.resumeMode~=nil and mode==F.resumeMode and c.owner()()==true
+ end
+ function F.getPermit()local p=permits[coroutine.running()];if type(p)=='function'and p()==true then return p end;return nil end
+ function F.run(p,fn,...)
+  local thread=coroutine.running();local before=permits[thread];permits[thread]=p
+  local values=table.pack(pcall(fn,...));permits[thread]=before
+  if not values[1]then error(values[2],0)end
+  return table.unpack(values,2,values.n)
+ end
+ function F.actionAllowed()return not F.blocking()or F.getPermit()~=nil end
+ function F.remoteAllowed(name)
+  return not F.blocking()or E.incoming(name)==true or F.getPermit()~=nil
+ end
+ function F.desired(saved)
+  if not F.blocking()then return saved end
+  if F.bossActive and F.allowedMode('watch')then return'watch'end
+  if F.resumeMode and F.allowedMode(F.resumeMode)then return F.resumeMode end
+  return'event'
+ end
+ return F
+end
+
+ end)()
+ local controller,observer,native
+ local F=newOwnership({controller=function()return controller end,incoming=function(name)
+  return Hub.incomingNetworkBindings and Hub.incomingNetworkBindings[name]~=nil
+   or name=='MatchResults_Snapshot'or name=='ResourcesGet_Show'
+ end})
+ Hub.Events=F;Runtime.events=F
+ local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
+ local function text(v)return type(v)=='string'and #v>0 and #v<=256 end
+ local function alive()return Runtime.alive and Runtime.ready==true and isCurrentHubSessionAlive()and game.GameId==10778033190 end
+ local function path(name)local root=ReplicatedStorage;for part in name:gmatch('[^.]+')do root=root and root:FindFirstChild(part)end;return root end
+ local cache={};local loaded={};local nextLoaded=0
+ local function module(name)
+  local object=path(name);if not object or not object:IsA('ModuleScript')then return nil end
+  if os.clock()>=nextLoaded then
+   nextLoaded=os.clock()+2;local getter=getloadedmodules
+   if type(getter)=='function'then local ok,list=pcall(getter);if ok and type(list)=='table'then loaded={};for _,m in pairs(list)do loaded[m]=true end end end
+  end
+  if not loaded[object]then return nil end
+  local row=cache[name];if row and row.source==object then return row.value,object end
+  local value=safeRequire(object)
+  if type(value)~='table'or path(name)~=object then return nil end
+  cache[name]={source=object,value=value};return value,object
+ end
+ local function moduleCurrent(name,source)return path(name)==source and loaded[source]==true end
+ local function rawRemote(name)local net=ReplicatedStorage:FindFirstChild('Network');return net and net:FindFirstChild(name)end
+ local function peek(name,key)
+  local f=module('Packages.Fusion');local value=module(name);local state=value and value[key]
+  if not f or type(f.peek)~='function'or state==nil then return nil,false end
+  local ok,result=pcall(f.peek,state);return result,ok
+ end
+ local epoch,mode,state,character=0,nil,nil,nil
+ local snapshot,retired,retiredOrder=nil,{},{}
+ local function retire(id)if text(id)and not retired[id]then retired[id]=true;retiredOrder[#retiredOrder+1]=id;if #retiredOrder>128 then retired[table.remove(retiredOrder,1)]=nil end end end
+ local function sync()
+  local m,gs,c=getCurrentGamemodeId(),ReplicatedStorage:FindFirstChild('GamemodeState'),getCharacter()
+  if m~=mode or gs~=state or c~=character then
+   if m~=mode or gs~=state then retire(snapshot and snapshot.runId);snapshot=nil end
+   mode,state,character=m,gs,c;epoch+=1
+  end
+ end
+ local function accept(raw)
+  sync()
+  if not alive()or mode=='overworld'or type(raw)~='table'or not state or raw.gamemodeId~=mode
+   or raw.activityId~=state:GetAttribute('ActivityId')or not text(raw.runId)or retired[raw.runId]
+   or not text(raw.activityId)or not finite(raw.startedAtServerTime)or raw.startedAtServerTime<=0
+   or(raw.status~='ongoing'and raw.status~='victory'and raw.status~='defeat')then return end
+  retire(snapshot and snapshot.runId~=raw.runId and snapshot.runId or nil)
+  snapshot={runId=raw.runId,activityId=raw.activityId,status=raw.status,startedAt=raw.startedAtServerTime,state=state}
+ end
+ F.snapshotEvent=accept
+ local function lobbyReady()
+  if not snapshot or(snapshot.status~='victory'and snapshot.status~='defeat')then return nil end
+  local ui=Hub.scanRaidUi and Hub.scanRaidUi();if not ui or not Hub.currentCombatPresentation(ui)or ui.loading or ui.resultsVisible~=true then return nil end
+  local own=ui.resultOwner;if not own then return nil end
+  local button,role
+  if own.primary and own.primary.action=='leave'then button,role=ui.resultPresentation,own.primary
+  elseif own.other and own.other.action=='leave'then button,role=own.otherButton,own.other end
+  if not button or not role or not Hub.currentRaidRole(button,role,own.gui,own.playerGui,true)then return nil end
+  if button.Active==false or button.Interactable==false then return false end
+  return Hub.rewardContinueClear(function()return alive()and snapshot~=nil and snapshot.state==state end)==true
+ end
+ local function context()
+  sync();local c,r=getCharacter(),getCharacterRoot();local position=r and r.Position
+  local ready=alive()and not Hub.isInitializingPreferences and not Hub.applyingPreferences and not Hub.restoringAutomaticSettings
+   and hasEcsReady()and c~=nil and r~=nil and r:IsDescendantOf(c)and isFiniteVector3(position)
+  local d=Hub.Dungeon
+  if not snapshot and d and d.snapshotState==state and d.snapshotWorld==(Hub.worldCacheEpoch or 0)then accept(d.snapshot)end
+  return{ready=ready,mode=mode,rawArea=LocalPlayer:GetAttribute('OverworldWorldId'),character=c,root=r,epoch=epoch,userId=LocalPlayer.UserId,
+   position=isFiniteVector3(position)and{x=position.X,y=position.Y,z=position.Z}or nil,
+   runKnown=snapshot~=nil and snapshot.state==state,runId=snapshot and snapshot.runId,activityId=snapshot and snapshot.activityId,
+   resultStatus=snapshot and snapshot.status,canReturnLobby=lobbyReady()}
+ end
+ local observerPorts={gameId=game.GameId,context=context,serverNow=function()return workspace:GetServerTimeNow()end,
+  module=module,moduleCurrent=moduleCurrent,components=Components,ecs=ecsWorld,isPosition=isFiniteVector3,
+  eligible=function(ent)
+   if not Components or not ecsWorld then return nil,false end
+   for _,key in ipairs({'DamageImmune','Invulnerable','GodMode','Unhurtable','Sealed','Undying','TimeStopped','Shielded','CounterStance','GuardLocked'})do
+    if Components[key]==nil then return nil,false end
+    local ok,has=pcall(ecsWorld.has,ecsWorld,ent,Components[key]);if not ok or type(has)~='boolean'then return nil,false end
+    if has then return false,true end
+   end
+   return true,true
+  end}
+ observer=newObserver(observerPorts)
+ local function observe(targets)observerPorts.components,observerPorts.ecs=Components,ecsWorld;return observer.observe(targets)end
+ local collection=game:GetService('CollectionService');local rewards={};local rewardOrder={}
+ function F.rewardEvent(_,metadata)
+  if not alive()or type(metadata)~='table'or metadata.theme~='HubBoss'then return end
+  local popup=metadata.popupId;local id=type(popup)=='string'and popup:match('^chest:(.+)$')
+  local b=controller and controller.body()
+  if not b or b.journal==false or b.journal.event.kind~='yeti'or not id or #id>512
+   or getCurrentGamemodeId()~='overworld'or LocalPlayer:GetAttribute('OverworldWorldId')~='hub_boss_arena'then return end
+  if not rewards[id]then rewardOrder[#rewardOrder+1]=id;if #rewardOrder>128 then rewards[table.remove(rewardOrder,1)]=nil end end
+  rewards[id]={theme=metadata.theme,popupId=popup,at=workspace:GetServerTimeNow(),intentId=b.intentId}
+ end
+ local function chest(id)
+  local o=observe(false);if not o.ready or o.mode~='overworld'or o.area~='hub_boss_arena'then return nil end
+  local list=collection:GetTagged('Chest');if #list>256 then return nil end
+  for _,model in ipairs(list)do
+   if model:IsDescendantOf(workspace)and model:GetAttribute('ChestId')==id then
+    local part=model:IsA('Model')and model.PrimaryPart or model:IsA('BasePart')and model
+    local prompt=part and part:FindFirstChildWhichIsA('ProximityPrompt')
+    local declared,identity
+    if prompt then declared,identity=Hub.readNativeChestIdentity(prompt)end
+    local anchor=prompt and chestPromptAnchor(prompt)
+    if not declared or not identity or identity.model~=model or not anchor or not isFiniteVector3(anchor.Position)then return nil end
+    -- A player-area attribute alone cannot bind a global tagged chest. Require the native prompt's actual activation radius.
+    local radius=prompt.MaxActivationDistance;local root=getCharacterRoot();local p=root and root.Position;local q=anchor.Position
+    if not finite(radius)or radius<=0 or radius>100 or not isFiniteVector3(p)
+     or(p.X-q.X)^2+(p.Y-q.Y)^2+(p.Z-q.Z)^2>radius^2 then return nil end
+    local free=identity.key==nil or Hub.chestUserListed(identity.free)
+    local claim=identity.claimants==nil or Hub.chestUserListed(identity.claimants)
+    local shared=model:GetAttribute('SharedChestOpen')
+    return{known=true,id=id,worldId=o.area,free=free,keyRequired=not free,claimable=claim,eligible=prompt.Enabled==true and shared~=true,
+     identity=model,position=anchor.Position,prompt=prompt,signature=identity}
+   end
+  end
+ end
+ local function findChest()
+  local list=collection:GetTagged('Chest');if #list>256 then return nil end
+  for _,model in ipairs(list)do local id=model:GetAttribute('ChestId');if text(id)then local row=chest(id);if row and row.free and row.claimable and row.eligible then return row end end end
+ end
+ local function existingChestReward(o,j)
+  if not o.ready or o.area~='hub_boss_arena'then return nil end
+  for id,r in pairs(rewards)do
+   if r.intentId==j.intentId and finite(r.at)and r.at>=j.event.scheduledAt then
+    local row=chest(id)
+    if row and row.free and row.claimable then return{id=id,theme=r.theme,popupId=r.popupId,at=r.at}end
+   end
+  end
+ end
+ local function enabled(control)if control and type(control.Value)=='boolean'then return control.Value end;return nil end
+ local modeControls={dungeon='AutoDungeonToggle',defense='AutoDefenseToggle',tower='AutoTowerToggle',raid='AutoRaidToggle',boss='AutoBossToggle',farm='AutoFarmToggle'}
+ local function savedMode()for _,m in ipairs({'dungeon','defense','tower','raid','boss','farm'})do if enabled(UI[modeControls[m]])then return m end end;return nil end
+ local prefRevision,prefKey=0,nil
+ local function canonical(v)
+  if type(v)=='table'then local keys={};for k in pairs(v)do keys[#keys+1]=k end;table.sort(keys,function(a,b)return tostring(a)<tostring(b)end)
+   local out={'{'};for _,k in ipairs(keys)do out[#out+1]=canonical(k)..':'..canonical(v[k])..';'end;out[#out+1]='}';return table.concat(out)
+  end
+  local s=tostring(v)
+  if type(v)=='string'then local bytes={};for i=1,#s do bytes[i]=string.format('%02X',s:byte(i))end;return'string'..#s..':'..table.concat(bytes)end
+  return type(v)..#s..':'..s
+ end
+ local function settings()
+  if Hub.isInitializingPreferences or Hub.applyingPreferences or Hub.restoringAutomaticSettings or next(Hub.pendingSettingsActivations or{})then return nil end
+  local all=Hub.captureRegisteredSettings();local b=controller and controller.body();local j=b and b.journal
+  local m=j and j~=false and j.phase~='done'and j.phase~='cancelled'and j.resumeMode or savedMode()or'none'
+  local selected={mode=m,automation={}}
+  for modeName,control in pairs(modeControls)do local on=enabled(UI[control]);if type(on)~='boolean'then return nil end;selected.automation[modeName]=on end
+  local prefixes={raid='Raid',defense='Defense',tower='Tower',boss='Boss',dungeon='Dungeon'}
+  local farmIds={SelectedEnemies=true,FarmPreferredEnemy=true,FarmAttackEverything=true,AutoFarmPresents=true}
+  for id,row in pairs(all)do
+   local prefix=prefixes[m]
+   local bound=m=='farm'and farmIds[id]or prefix and id:sub(1,#prefix)==prefix and not id:find('Priority',1,true)and not id:find('Boon',1,true)
+   if bound then
+    if Hub.pendingSettingsControls[id]then return nil end;selected[id]=row
+   end
+  end
+  local key=canonical(selected);if #key>16384 then return nil end
+  if key~=prefKey then prefKey=key;prefRevision+=1 end
+  return{key=key,revision=prefRevision,mode=m}
+ end
+ local function switches()return{yeti=enabled(UI.AutoKingYetiToggle),storm=enabled(UI.AutoCandyStormToggle)}end
+ local function origin(o)
+  if not o or not o.ready then return nil end
+  if o.mode=='overworld'and o.area and o.position then
+   local flow=Hub.bossFarmExcursion
+   if flow and flow.departureCaptured==true and flow.home and text(flow.home.worldId)and finite(flow.home.x)and finite(flow.home.y)and finite(flow.home.z)then
+    return{mode='overworld',world=flow.home.worldId,position={x=flow.home.x,y=flow.home.y,z=flow.home.z}}
+   end
+   return{mode='overworld',world=o.area,position=o.position}
+  end
+  if modeControls[o.mode]and o.runKnown==true and text(o.runId)and text(o.activityId)and savedMode()==o.mode then
+   return{mode=o.mode,runId=o.runId,activityId=o.activityId}
+  end
+ end
+ local function actionsReleased(o)
+  if next(Hub.pendingActions or{})or Hub.raidDowntimeJob or Hub.raidJoinTransaction then return false end
+  local d=Hub.Dungeon;if d and next(d.activeCalls or{})then return false end
+  return o and o.ready==true and o.native and o.native.departureActive==false and o.native.travelBusy==false
+ end
+ local function ownedBody()return controller and controller.body()end
+ local function cleanupOwner()
+  local b=ownedBody();local id=b and b.intentId
+  return function()local now=ownedBody();return alive()and id~=false and id~=nil and now and now.intentId==id and F.blocking()end
+ end
+ local function pause(owner)
+  if not owner()then return false end
+  local c,r=getCharacter(),getCharacterRoot();local remote=rawRemote(Config.Remotes.SetAutoAttack)
+  if not remote or not remote:IsA('RemoteEvent')or not owner()or c~=getCharacter()or r~=getCharacterRoot()then return false end
+  return pcall(function()if owner()and rawRemote(Config.Remotes.SetAutoAttack)==remote then remote:FireServer(false)else error('retired')end end)
+ end
+ local function stopBossPass()
+  F.bossActive=false
+  if Hub.raidDowntimeJob then return false end
+  local lease=Hub.bossWatchLease;local flow=Hub.bossFarmExcursion
+  if flow and flow.mode=='watch'and flow.attackEnabled then if not pause(cleanupOwner())then return false end;flow.attackEnabled=false end
+  if lease then Hub.retireIndependentBossVisit(lease)end
+  return Hub.bossWatchLease==nil and Hub.bossFarmExcursion==nil and Hub.raidDowntimeJob==nil
+ end
+ local bossReceipts={};local bossDefinition;local bossEffectId
+ function F.bossDefinition()return F.bossActive and bossDefinition or nil end
+ function F.bossReturned(flow)
+  if F.bossActive and bossDefinition and flow.definition.key==bossDefinition.key and flow.completed==true and flow.eventChecked==true then
+   bossReceipts[bossEffectId]=true
+  end
+ end
+ function F.bossObserved(flow,observation)
+  if not F.bossActive or not bossDefinition or flow.definition.key~=bossDefinition.key or not controller.bossEligible()then return end
+  -- A confirmed native respawn deadline is a completed check; disappearance and timeouts remain unknown.
+  if observation.state=='cooldown'and finite(observation.respawnAt)and observation.respawnAt>workspace:GetServerTimeNow()then flow.eventChecked=true end
+ end
+ local function bossNext(o,checked)
+  if enabled(UI.FarmBossWatchToggle)==false then return false end
+  if enabled(UI.FarmBossWatchToggle)~=true or Hub.pendingSettingsControls.FarmBossTargets then return nil end
+  local values=UI.FarmBossTargetsDropdown and UI.FarmBossTargetsDropdown.Value
+  if type(values)~='table'then return nil end
+  local defs=Hub.getSelectedFarmBosses();local selected=0;for k,v in pairs(values)do if v==true or type(k)=='number'and type(v)=='string'then selected+=1 end end
+  if #defs~=selected then return nil end
+  for _,def in ipairs(defs)do if not table.find(checked,def.key)then return{key=def.key,worldId=def.worldId}end end
+  return false
+ end
+ local resumeJobs={}
+ local function prepareResume(o,j)
+  if o.mode~='overworld'or o.area~='champion_city'or not actionsReleased(o)then return false end
+  if not retired[j.origin.runId]then
+   -- This persisted returning intent has already acknowledged native event arrival after leaving its original run.
+   if j.phase~='returning'then return false end
+   retire(j.origin.runId)
+  end
+  if j.origin.mode=='dungeon'then
+   local d=Hub.Dungeon;if not d then return false end
+   local kind,raw=d.ports.load();if kind~='ok'then return false end
+   local old=d.journalPolicy.validate(raw,LocalPlayer.UserId)
+   if not old or old.runId~=j.origin.runId or(old.phase~='admitted'and old.phase~='terminal')then return false end
+   d.resetCycle()
+  elseif j.origin.mode=='defense'then
+   local d=Hub.Defense;if d and d.runId and d.runId~=j.origin.runId then return false end
+   if d and d.reset then d.reset()end
+  elseif j.origin.mode=='raid'then Hub.clearRaidResultState();raidRuntimeState.transitioning=false end
+  return true
+ end
+ local function delegatedBegin(e,owner,o)
+  local job={state='pending'}
+  if e.kind=='home_move'then
+   Runtime.nativeTask.spawn(function()
+    local b=ownedBody();local h=b and b.journal and b.journal.origin.position
+    if not h or not owner()then job.state='unsent';return end
+    local moved=F.run(owner,teleportCharacterTo,Vector3.new(h.x,h.y,h.z),nil,owner,true)
+    if moved and owner()then job.state='sent'else job.state='unknown'end
+   end)
+  elseif e.kind=='resume_mode'then
+   F.resumeMode=e.mode;resumeJobs[e.id]={mode=e.mode,oldRun=ownedBody().journal.origin.runId,started=false,job=job};job.state='sent'
+  elseif e.kind=='boss_visit'then
+   if not owner()or Hub.bossWatchLease or Hub.bossFarmExcursion or Hub.raidDowntimeJob then job.state='unsent';return job end
+   bossDefinition=nil;bossEffectId=e.id
+   local defs=Hub.getSelectedFarmBosses();for _,def in ipairs(defs)do if def.key==e.bossKey and def.worldId==e.targetArea then bossDefinition=def;break end end
+   if not bossDefinition or not owner()then job.state='unsent';return job end
+   local observation=Hub.observeFarmBoss(bossDefinition)
+   if not owner()then job.state='unsent';return job end
+   if observation.state=='cooldown'and finite(observation.respawnAt)and observation.respawnAt>o.now then bossReceipts[e.id]=true;job.state='sent';return job end
+   F.nextBossRetry=os.clock()+30
+   F.bossActive=true;CombatState.generation+=1;Hub.retireCombatWorker();CombatState.activeMode='watch'
+   Hub.bossWatchLease={generation=CombatState.generation,character=getCharacter(),root=getCharacterRoot(),toggle=UI.FarmBossWatchToggle}
+   F.run(owner,Hub.tickIndependentBossVisits);job.state='sent'
+  else job.state='unsent'end
+  return job
+ end
+ local function delegatedReceipt(e,o)
+  if e.kind=='boss_visit'then
+   if enabled(UI.FarmBossWatchToggle)==false then if stopBossPass()then return{bossKey=e.bossKey}end;return nil end
+   if bossReceipts[e.id]and stopBossPass()then return{bossKey=e.bossKey}end
+  elseif e.kind=='home_move'then
+   local b=ownedBody();local h=b and b.journal.origin.position;local p=o.position
+   if h and p and o.area==b.journal.origin.world and(p.x-h.x)^2+(p.y-h.y)^2+(p.z-h.z)^2<=36 then return true end
+  elseif e.kind=='resume_mode'then
+   local b=ownedBody();local j=b and b.journal
+   if not j then return nil end
+   if j.origin.mode=='overworld'then
+    if b.cancelRequested and o.mode=='overworld'and o.area==j.origin.world and o.position and actionsReleased(o)then
+     local p,h=o.position,j.origin.position
+     if(p.x-h.x)^2+(p.y-h.y)^2+(p.z-h.z)^2<=36 then return true end
+    end
+    if CombatState.activeMode==e.mode and CombatState.worker and coroutine.status(CombatState.worker)~='dead'and o.mode=='overworld'and o.area==j.origin.world then return true end
+   elseif o.mode==j.origin.mode and o.runKnown==true and o.runId~=j.origin.runId and o.activityId==j.origin.activityId and o.resultStatus=='ongoing'then return true end
+  end
+ end
+ native=newNative({gameId=game.GameId,userId=LocalPlayer.UserId,observe=function()return observe(false)end,module=module,moduleCurrent=moduleCurrent,
+  prepare=function(e,owner)
+   if not owner()or type(Hub.savePersistentTogglesState)~='function'then return false end
+   local b=ownedBody();local m=b and b.journal and b.journal.resumeMode
+   if Hub.savePersistentTogglesState(m~='none'and m or nil)~=true or not owner()then return false end
+   local boot=Hub.sessionRecovery
+   return boot and type(boot.armContinuation)=='function'and boot:armContinuation()==true and owner()
+  end,
+  remote=rawRemote,remoteCurrent=function(name,r)return rawRemote(name)==r end,
+  spawn=function(fn)local p=F.getPermit();Runtime.nativeTask.spawn(function()F.run(p,fn)end)end,
+  entryAllowed=function(o)local b=ownedBody();return b and Policy.entryAllowed(o,b.journal.event)==true end,
+  stormCurrent=function(o,e)local b=ownedBody();local c=o and o.storm;return b and Policy.entryAllowed(o,b.journal.event)==true and c and c.event
+   and c.event.id==e.stormId and c.event.worldId==e.targetArea end,
+  chest=chest,move=function(point,owner)return teleportCharacterTo(point,nil,owner,true)end,
+  receipt=function(id)local b=ownedBody();local r=rewards[id];if b and r and r.intentId==b.intentId then return r end end,
+  receiptFloor=function(e)local b=ownedBody();if b and type(b.effect)=='table'and b.effect.id==e.id and b.journal.event.kind=='yeti'then return b.journal.event.scheduledAt end end,
+  delegatedBegin=delegatedBegin,delegatedReceipt=delegatedReceipt,
+  delegatedPoll=function(e,job,owner,o)
+   local b=ownedBody();local info=resumeJobs[e.id]
+   if e.kind=='resume_mode'and b and b.cancelRequested and type(b.effect)=='table'and b.effect.id==e.id
+    and info and info.job==job and info.started==false and actionsReleased(o)then F.resumeMode=nil;job.state='unsent'end
+  end,
+  delegatedAbort=function(e)
+   if type(e)~='table'then return end
+   if e.kind=='boss_visit'then stopBossPass()elseif e.kind=='resume_mode'then F.resumeMode=nil end
+  end})
+ local box=_G;if type(getgenv)=='function'then local ok,value=pcall(getgenv);if ok and type(value)=='table'then box=value end end
+ local store=newStore({gameId=game.GameId,userId=LocalPlayer.UserId,box=box,validate=function(raw)return V.validate(raw,LocalPlayer.UserId)end,
+  empty=function()return V.empty(LocalPlayer.UserId)end,isfile=isfile,readfile=readfile,writefile=writefile,
+  encode=function(value)return HttpService:JSONEncode(value)end,decode=function(value)return HttpService:JSONDecode(value)end,
+  spawnNative=Runtime.nativeTask.spawn})
+ controller=newController({gameId=game.GameId,userId=LocalPlayer.UserId,scopeAlive=alive,id=function()return HttpService:GenerateGUID(false)end,
+  settings=settings,enabled=switches,origin=origin,actionsReleased=actionsReleased,store=store,
+  adoptRevision=function(revision,key)local current=settings();if current and current.key==key then prefRevision=revision end end,
+  suspend=function(j,owner)
+   F.resumeMode=nil;for key,value in pairs(Hub.actionEpoch or{})do if finite(value)then Hub.actionEpoch[key]=value+1 end end
+   F.run(cleanupOwner(),pause,cleanupOwner())
+   if not Hub.raidDowntimeJob then
+    if Hub.bossWatchLease then local flow=Hub.bossFarmExcursion;if flow then flow.attackEnabled=false end;Hub.retireIndependentBossVisit(Hub.bossWatchLease)end
+    if not Hub.bossWatchLease then Hub.bossFarmExcursion=nil end
+   end
+  end,
+  release=function()
+   F.resumeMode=nil;F.bossActive=false;bossDefinition=nil;F.proxy.Value=true
+   local b=ownedBody();local j=b and b.journal
+   if j and j~=false and j.phase=='done'and j.origin.mode=='overworld'then Hub.bossFarmPreserveWorld=j.origin.world
+   else local o=observe(false);Hub.bossFarmPreserveWorld=o.ready and o.mode=='overworld'and o.area or nil end
+   if CombatState.activeMode=='event'then CombatState.generation+=1;CombatState.activeMode=nil;Hub.retireCombatWorker()end
+  end,
+  begin=function(e,owner,o)return F.run(owner,native.begin,e,owner,o)end,poll=native.poll,receipt=native.receipt,abort=native.abort,
+  chest=function()return findChest()end,existingChestReward=existingChestReward,
+  rewardClear=function(o,owner)return F.run(owner,Hub.tickRewardContinue,owner)==true and o.native and o.native.windowKnown==true
+   and o.native.window==nil and o.native.inputSuppressed==false and o.native.departureActive==false and o.native.travelBusy==false end,
+  bossNext=bossNext,bossReleased=function()
+   if not F.bossActive and Hub.bossWatchLease then stopBossPass()end
+   local o=observe(false)
+   return o.ready==true and o.native.departureActive==false and o.native.travelBusy==false and o.native.inputSuppressed==false
+    and Hub.bossWatchLease==nil and Hub.bossFarmExcursion==nil and Hub.raidDowntimeJob==nil
+  end,closeBossPass=stopBossPass,
+  prepareResume=prepareResume,workerRestored=function(m)return savedMode()==m and CombatState.activeMode==m and CombatState.worker and coroutine.status(CombatState.worker)~='dead'end,
+  modeRestored=function(j,o)return o.mode==j.origin.mode and o.runKnown==true and o.runId~=j.origin.runId and o.activityId==j.origin.activityId and o.resultStatus=='ongoing'end,
+  status=function(message)setParagraphText(UI.eventStatusParagraph,message)end})
+ F.controller=controller;F.policy=Policy
+ function F.targetAllowed(ent)
+  if not controller.fighting()then return false end
+  local b=ownedBody();local result=Policy.targets(observe(true),b.journal.event,enabled(UI.YetiMobsFirstToggle)==true)
+  return result.known==true and result.ids[ent]==true and controller.owner()()==true
+ end
+ function F.pick(skipImmune,skipShielded,pack)
+  if not controller.fighting()then return nil end
+  local owner=controller.owner();local b=ownedBody();local o=observe(true)
+  local result=Policy.targets(o,b.journal.event,enabled(UI.YetiMobsFirstToggle)==true)
+  if result.known~=true or not owner()then return nil end
+  local target=findNextEnemy(nil,{'Nearest'},skipImmune,skipShielded,pack,nil,function(ent)return owner()and result.ids[ent]==true end)
+  return target~=nil and F.targetAllowed(target)and target or nil
+ end
+ function F.fightOwner()
+  local owner=controller.owner();return function()
+   if not owner()or not controller.fighting()then return false end
+   local o=observe(false)
+   return o.ready==true and o.native.windowKnown==true and o.native.window==nil and o.native.inputSuppressed==false
+    and o.native.travelBusy==false and o.native.departureActive==false and owner()
+  end
+ end
+ function F.prepareFight()
+  if not F.fightOwner()()then return false end
+  local b=ownedBody();local owner=controller.owner();local o=observe(true)
+  local targets=Policy.targets(o,b.journal.event,enabled(UI.YetiMobsFirstToggle)==true)
+  if targets.known~=true then pause(owner);return false end
+  local a=targets.approach
+  if not a then if next(targets.ids)==nil then pause(owner);return false end;return true end
+  if not pause(owner)then return false end
+  local record=F.discovery
+  local key=b.intentId..':'..tostring(a.entity)..':'..a.characterId
+  if not record or record.key~=key then record={key=key,attempts=0,at=os.clock(),nextAt=0};F.discovery=record end
+  if os.clock()<record.nextAt then return false end
+  if record.attempts>=2 then record.attempts=0;record.nextAt=os.clock()+30;return false end
+  local function current()
+   if not owner()or not controller.fighting()then return false end
+   local fresh=observe(true)
+   if not fresh.ready or fresh.character~=o.character or fresh.root~=o.root or fresh.epoch~=o.epoch or fresh.area~=o.area then return false end
+   if fresh.native.inputSuppressed~=false or fresh.native.windowKnown~=true or fresh.native.window~=nil
+    or fresh.native.travelBusy~=false or fresh.native.departureActive~=false then return false end
+   local pick=Policy.targets(fresh,b.journal.event,enabled(UI.YetiMobsFirstToggle)==true).approach
+   return pick and pick.entity==a.entity and pick.characterId==a.characterId
+    and(pick.position.x-a.position.x)^2+(pick.position.y-a.position.y)^2+(pick.position.z-a.position.z)^2<=4096 and owner()
+  end
+  if not current()then return false end
+  record.attempts+=1;record.nextAt=os.clock()+2
+  local offset=Config.AttackOffset
+  local p=Vector3.new(a.position.x+(offset and offset.X or 0),a.position.y+(offset and offset.Y or 0),a.position.z+(offset and offset.Z or 0))
+  setParagraphText(UI.eventStatusParagraph,targets.priority=='golden'and'Approaching the observed Golden Gift; waiting for current-world eligibility.'or'Approaching an observed Event target; attacks remain paused until it is eligible.')
+  teleportCharacterTo(p,nil,current,true)
+  return false
+ end
+ function F.tick()
+  if not alive()then return end
+  observerPorts.components,observerPorts.ecs=Components,ecsWorld
+  local o=observe(true);controller.tick(o)
+  if F.bossActive then F.run(controller.owner(),Hub.tickIndependentBossVisits)end
+  local b=ownedBody()
+  if b and b.journal~=false and type(b.effect)=='table'and controller.owner(b.effect.id)()then
+   local e=b.effect
+   if e.kind=='resume_mode'and F.resumeMode==nil and savedMode()==e.mode then
+    if b.journal.origin.mode=='overworld'and o.mode=='overworld'and o.area==b.journal.origin.world
+     or b.journal.origin.mode~='overworld'and prepareResume(o,b.journal)then F.resumeMode=e.mode end
+   elseif e.kind=='boss_visit'and controller.bossEligible()and not bossReceipts[e.id]and not Hub.bossWatchLease and not Hub.bossFarmExcursion
+    and not Hub.raidDowntimeJob and o.ready and o.mode=='overworld'and(o.area=='champion_city'or o.area==e.targetArea)
+    and o.native.departureActive==false and o.native.travelBusy==false and o.native.inputSuppressed==false and os.clock()>=(F.nextBossRetry or 0)then
+    F.run(controller.owner(e.id),delegatedBegin,e,controller.owner(e.id),o)
+   end
+  end
+  if controller.blocking()and not F.fightOwner()()and not F.bossActive and not F.resumeMode and os.clock()>=(F.nextPause or 0)then
+   if pause(cleanupOwner())then F.nextPause=os.clock()+1 end
+  end
+  F.lastObservation=o;F.lastBody=b
+ end
+ function F.supervise(start)
+  if not F.blocking()then return false end
+  local desired=F.desired(savedMode())
+  if desired=='watch'then return true end
+  if not controller.owner()()then return true end
+  local worker=CombatState.worker
+  local b=ownedBody();local info=b and type(b.effect)=='table'and resumeJobs[b.effect.id]
+  if info and desired==info.mode then info.started=true end
+  if CombatState.activeMode~=desired or not worker or coroutine.status(worker)=='dead'then F.run(controller.owner(),start,desired)end
+  return true
+ end
+ function F.intentionalHold()
+  local b,o=ownedBody(),F.lastObservation
+  if not b or not b.journal or b.journal==false or b.cancelRequested or b.effect~=false or not controller.owner()()or not o or not o.ready then return nil end
+  if b.journal.phase=='departing'and o.mode=='overworld'and o.area=='champion_city'and Policy.entryAllowed(o,b.journal.event)~=true
+   and o.now>=b.journal.event.scheduledAt-60 and o.now<b.journal.event.scheduledAt then return'hourly_event_preparation'end
+  if b.journal.phase=='event'and b.journal.event.kind=='storm'and o.storm.known and o.storm.loaded==true and o.storm.event
+   and o.query.known==true and o.area==o.storm.event.worldId and o.now<o.storm.event.endsAt
+   and o.native.inputSuppressed==false and o.native.windowKnown==true and o.native.window==nil then
+   local targets=Policy.targets(o,b.journal.event,enabled(UI.YetiMobsFirstToggle)==true)
+   if targets.known and next(targets.ids)==nil and not targets.approach then return'hourly_storm_spawn_wait'end
+  end
+  return nil
+ end
+ function F.watchdogActive()
+  if controller.blocking()then return true end
+  local b,o=ownedBody(),F.lastObservation
+  if not b or not o or not o.ready or o.features.known~=true or not finite(o.now)then return true end
+  local switchesNow=switches()
+  for _,kind in ipairs({'yeti','storm'})do
+   if switchesNow[kind]==true then
+    local expiry=kind=='yeti'and o.features.yetiEndsAt or o.features.stormEndsAt
+    if finite(expiry)and expiry>o.now then
+     local offset=kind=='yeti'and 0 or 1800
+     local current=math.floor((o.now-offset)/3600)*3600+offset
+     local nextAt=current+3600
+     if o.now<current+600 and b.history[kind]~=current or o.now>=nextAt-60 and b.history[kind]~=nextAt then return true end
+    end
+   elseif switchesNow[kind]~=false then return true end
+  end
+  return false
+ end
+ Runtime.cleanupHandlers[#Runtime.cleanupHandlers+1]=function()F.proxy.Value=false end
+ end)()
+end
+-- END HOURLY EVENT RUNTIME
+
+
 
 -- BEGIN FARM IDLE EXPLORATION
 do
@@ -22535,7 +24104,8 @@ end
 -- END FARM IDLE EXPLORATION
 
 startCombatLoop = function(mode)
-    if CombatState.activeMode == "dungeon" and Hub.Dungeon then Hub.Dungeon.cancel() end
+    if Hub.Events and not Hub.Events.allowedMode(mode) then return end
+    if mode ~= "event" and CombatState.activeMode == "dungeon" and Hub.Dungeon then Hub.Dungeon.cancel() end
     if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition() end
     if Hub.prepareRaidDowntimeHandoff then Hub.prepareRaidDowntimeHandoff() end
     if Hub.invalidateRaidTeamWork then Hub.invalidateRaidTeamWork("mode_started") end
@@ -22548,6 +24118,7 @@ startCombatLoop = function(mode)
     CombatState.engageAttempt, CombatState.autoAttackAttempt = nil, nil
     CombatState.raidObservation = nil
 
+    if mode ~= "event" then
     if mode ~= "dungeon" and UI.AutoDungeonToggle and UI.AutoDungeonToggle.Value then UI.AutoDungeonToggle:SetValue(false) end
     if mode ~= "defense" and UI.AutoDefenseToggle and UI.AutoDefenseToggle.Value then UI.AutoDefenseToggle:SetValue(false) end
     -- Mutual exclusion between all five combat modes
@@ -22565,11 +24136,12 @@ startCombatLoop = function(mode)
         UI.AutoTowerToggle:SetValue(false)
     end
 
-    local modeToggle = ({ farm = UI.AutoFarmToggle, boss = UI.AutoBossToggle, raid = UI.AutoRaidToggle, tower = UI.AutoTowerToggle, defense = UI.AutoDefenseToggle, dungeon = UI.AutoDungeonToggle })[mode]
+    end -- Event suspension preserves all saved mode switches.
+    local modeToggle = ({ farm = UI.AutoFarmToggle, boss = UI.AutoBossToggle, raid = UI.AutoRaidToggle, tower = UI.AutoTowerToggle, defense = UI.AutoDefenseToggle, dungeon = UI.AutoDungeonToggle, event = Hub.Events and Hub.Events.proxy })[mode]
     if not Hub.isCombatRunCurrent(mode, myGen) or not (modeToggle and modeToggle.Value) then return end
 
     local statusParagraph = ({ farm = UI.farmStatusParagraph, boss = UI.bossStatusParagraph,
-        raid = UI.raidStatusParagraph, tower = UI.towerStatusParagraph, defense = UI.defenseStatusParagraph, dungeon = UI.dungeonStatusParagraph })[mode]
+        raid = UI.raidStatusParagraph, tower = UI.towerStatusParagraph, defense = UI.defenseStatusParagraph, dungeon = UI.dungeonStatusParagraph, event = UI.eventStatusParagraph })[mode]
     setParagraphText(statusParagraph, L("Iniciando combate...", "Starting combat..."))
 
     CombatState.lastTickAt = os.clock()
@@ -22581,7 +24153,7 @@ startCombatLoop = function(mode)
         local retreatRemote = getNetworkRemote(Config.Remotes.RetreatUnits)
 
         if not Hub.isCombatRunCurrent(mode, myGen) or not (modeToggle and modeToggle.Value) then return end
-        if mode ~= "tower" and mode ~= "defense" and mode ~= "dungeon" and not (Hub.bossFarmTravelBlocked and Hub.bossFarmTravelBlocked(mode, myGen)) and not (mode == "raid" and Hub.raidDowntimeBlocksRaid and Hub.raidDowntimeBlocksRaid()) and not (mode == "raid" and Hub.raidFarmingTeamRequired and Hub.raidFarmingTeamRequired() and not Hub.isRaidFarmingTeamConfirmedForAction()) and not (mode == "raid" and Hub.raidSecretChestHolding and Hub.raidSecretChestHolding()) and autoAttackRemote and autoAttackRemote:IsA("RemoteEvent") then
+        if mode ~= "tower" and mode ~= "defense" and mode ~= "dungeon" and mode ~= "event" and not (Hub.bossFarmTravelBlocked and Hub.bossFarmTravelBlocked(mode, myGen)) and not (mode == "raid" and Hub.raidDowntimeBlocksRaid and Hub.raidDowntimeBlocksRaid()) and not (mode == "raid" and Hub.raidFarmingTeamRequired and Hub.raidFarmingTeamRequired() and not Hub.isRaidFarmingTeamConfirmedForAction()) and not (mode == "raid" and Hub.raidSecretChestHolding and Hub.raidSecretChestHolding()) and autoAttackRemote and autoAttackRemote:IsA("RemoteEvent") then
             pcall(function()
                 local fire = autoAttackRemote.FireServer
                 if type(fire) == "function" and Hub.isCombatRunCurrent(mode, myGen) and modeToggle.Value
@@ -22609,18 +24181,21 @@ startCombatLoop = function(mode)
             tower = UI.towerStatusParagraph,
             defense = UI.defenseStatusParagraph,
         dungeon = UI.dungeonStatusParagraph,
+        event = UI.eventStatusParagraph,
         })[mode]
         local lastActiveCombatOrProgressAt = os.clock()
         local wasInsideInstance = isInStageInstance() or isInRaidInstance()
         local towerFightOwner = nil
         local defenseFightOwner = nil
         local dungeonFightOwner = nil
+        local eventFightOwner = nil
         local function ownsCombatMovement()
             return Hub.isCombatRunCurrent(mode, myGen) and modeToggle.Value
                 and (getCurrentGamemodeId() ~= "dungeon" or mode == "dungeon")
                 and (mode ~= "tower" or (towerFightOwner ~= nil and towerFightOwner()))
                 and (mode ~= "defense" or (defenseFightOwner ~= nil and defenseFightOwner()))
                 and (mode ~= "dungeon" or (dungeonFightOwner ~= nil and dungeonFightOwner()))
+                and (mode ~= "event" or (eventFightOwner ~= nil and eventFightOwner()))
         end
         local function ownsCombatAction()
             return ownsCombatMovement() and (not Hub.farmBossMovementAllowed or Hub.farmBossMovementAllowed(mode, myGen))
@@ -22630,6 +24205,7 @@ startCombatLoop = function(mode)
                 and (mode ~= "defense" or not Hub.isDefenseTargetAllowed or Hub.isDefenseTargetAllowed(currentTarget))
                 and (mode ~= "defense" or ownsCombatMovement())
                 and (mode ~= "dungeon" or (isEcsEnemyAliveInCurrentWorld(currentTarget) and Hub.isDungeonTargetAllowed(currentTarget) and ownsCombatMovement()))
+                and (mode ~= "event" or (Hub.Events.targetAllowed(currentTarget) and ownsCombatMovement()))
         end
 
         while isCurrentHubSessionAlive() and CombatState.activeMode == mode and CombatState.generation == myGen do
@@ -22676,6 +24252,21 @@ startCombatLoop = function(mode)
                 continue
             end
 
+            if mode == "event" then
+                eventFightOwner = Hub.Events and Hub.Events.fightOwner()
+                if not Hub.Events.prepareFight() then
+                    currentTarget, lastEngagedPackId = nil, nil
+                    CombatState.selectedEntity, CombatState.selectedPackSource = nil, nil
+                    task.wait(0.25)
+                    continue
+                end
+                if not ownsCombatMovement() or (Hub.tickSafeFarm and Hub.tickSafeFarm(mode, myGen, nil, statusParagraph)) then
+                    currentTarget, lastEngagedPackId = nil, nil
+                    CombatState.selectedEntity, CombatState.selectedPackSource = nil, nil
+                    task.wait(0.25)
+                    continue
+                end
+            end
             if mode == "dungeon" then
                 dungeonFightOwner = nil
                 local ready = Hub.tickDungeonFlow and Hub.tickDungeonFlow(mode, myGen) == true
@@ -23045,7 +24636,9 @@ startCombatLoop = function(mode)
             else
                 -- Reavalia a prioridade a cada tick para garantir que troque imediatamente para Lacaios/Boss/Menor HP/Brilhante!
                 local bestCandidate
-                if mode == "dungeon" and Hub.pickDungeonEnemy then
+                if mode == "event" and Hub.Events then
+                    bestCandidate = Hub.Events.pick(skipImmune, skipShielded, lastEngagedPackId)
+                elseif mode == "dungeon" and Hub.pickDungeonEnemy then
                     bestCandidate = Hub.pickDungeonEnemy(skipImmune, skipShielded, lastEngagedPackId)
                 elseif mode == "farm" and Hub.pickFarmEnemy then
                     bestCandidate = Hub.pickFarmEnemy(targetFilter, priorityMode, skipImmune, skipShielded, lastEngagedPackId)
@@ -23061,6 +24654,7 @@ startCombatLoop = function(mode)
                 end
             end
 
+            if mode == "event" and not Hub.Events.targetAllowed(currentTarget) then currentTarget = nil end
             if mode == "dungeon" and not Hub.isDungeonTargetAllowed(currentTarget) then currentTarget = nil end
             if mode == "raid" then Hub.observeRaidProgress(raidProgress, currentTarget, now) end
 
@@ -23234,6 +24828,7 @@ startCombatLoop = function(mode)
 end
 
 Hub.superviseCombatWorker = function()
+    if Hub.Events and Hub.Events.supervise(startCombatLoop) then return true end
     if not Runtime.alive or Hub.isInitializingPreferences or Hub.applyingPreferences or CombatState.intentionalStop then return false end
     local desiredMode = nil
     if UI.AutoDungeonToggle and UI.AutoDungeonToggle.Value then
@@ -23307,6 +24902,7 @@ Hub.superviseCombatWorker = function()
         tower = UI.towerStatusParagraph,
         defense = UI.defenseStatusParagraph,
         dungeon = UI.dungeonStatusParagraph,
+        event = UI.eventStatusParagraph,
     })[desiredMode]
     setParagraphText(statusParagraph, L("Recuperando motor de combate...", "Recovering combat worker..."))
     startCombatLoop(desiredMode)
@@ -23510,6 +25106,7 @@ task.spawn(function()
         task.wait(0.10)
         if not isCurrentHubSessionAlive() then break end
         if Hub.isInitializingPreferences or Hub.applyingPreferences or Hub.restoringAutomaticSettings then continue end
+        if Hub.Events and Hub.Events.blocking() then continue end
         local now = os.clock()
 
         if CombatState.activeMode == nil then
@@ -23578,7 +25175,7 @@ task.spawn(function()
             if aa and aa:IsA("RemoteEvent") then
                 pcall(function()
                     local fire = aa.FireServer
-                    if CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon" and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and not (Hub.raidTeamWantsHoldAttack and Hub.raidTeamWantsHoldAttack()) then fire(aa, true) end
+                    if CombatState.activeMode ~= "tower" and CombatState.activeMode ~= "defense" and CombatState.activeMode ~= "dungeon" and getCurrentGamemodeId() ~= "dungeon" and not (Hub.raidDowntimeOwnsAttack and Hub.raidDowntimeOwnsAttack()) and not (Hub.bossFarmOwnsAttack and Hub.bossFarmOwnsAttack()) and not (Hub.raidTeamWantsHoldAttack and Hub.raidTeamWantsHoldAttack()) and (not Hub.Events or Hub.Events.actionAllowed()) then fire(aa, true) end
                 end)
             end
             if UI.OpClientPassUnlockToggle and UI.OpClientPassUnlockToggle.Value then
@@ -23638,17 +25235,22 @@ task.spawn(function()
         end
         pcall(Hub.refreshRaidStanding)
         pcall(Hub.refreshRaidCatalog)
-        pcall(Hub.tryResumeRaidOnLobby)
+        if Hub.Events then pcall(Hub.Events.tick) end
+        if not (Hub.Events and Hub.Events.blocking()) then pcall(Hub.tryResumeRaidOnLobby) end
         pcall(Hub.observeRaidResultCombat)
         pcall(Hub.superviseCombatWorker)
-        pcall(Hub.tickRewardAutomation)
-        if Hub.maintainFarmBossDetour then pcall(Hub.maintainFarmBossDetour) end
-        if Hub.tickIndependentBossVisits then pcall(Hub.tickIndependentBossVisits) end
+        if not (Hub.Events and Hub.Events.blocking()) then pcall(Hub.tickRewardAutomation) end
+        if not Hub.Events then
+            if Hub.maintainFarmBossDetour then pcall(Hub.maintainFarmBossDetour) end
+            if Hub.tickIndependentBossVisits then pcall(Hub.tickIndependentBossVisits) end
+        end
         if Hub.refreshSummonsUI then pcall(Hub.refreshSummonsUI) end
-        pcall(Hub.tickRaidDowntimeMaintenance)
+        if not (Hub.Events and Hub.Events.blocking()) then pcall(Hub.tickRaidDowntimeMaintenance) end
         if Hub.updateRaidTeamCombatClock then pcall(Hub.updateRaidTeamCombatClock) end
-        pcall(Hub.tickRaidReplay)
-        pcall(Hub.runRaidCardsTick)
+        if not (Hub.Events and Hub.Events.blocking()) then
+            pcall(Hub.tickRaidReplay)
+            pcall(Hub.runRaidCardsTick)
+        end
         task.wait(0.25)
     end
 end)
