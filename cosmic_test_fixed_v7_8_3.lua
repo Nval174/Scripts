@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Dungeon Recovery fix1. Run this complete bundle.
+-- Cosmic Hub v7.8.16 Defense UI fix1. Run this complete bundle.
 -- BEGIN COSMIC EVENT CANCEL FIX1 UPGRADE
 -- The original bootstrap refuses duplicate launches. Replace only this game's old Cosmic session.
 do
@@ -131,7 +131,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_dungeon_recovery_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_defense_ui_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -20361,7 +20361,6 @@ return P
         for _, name in ipairs(names) do root = root and root:FindFirstChild(name) end
         return root
     end
-    local function gui(names) return path(LocalPlayer:FindFirstChild('PlayerGui'), names) end
     local function visible(node)
         if not node or not node.Parent then return false end
         local cursor = node
@@ -20372,6 +20371,32 @@ return P
             cursor = cursor.Parent
         end
         return cursor == LocalPlayer
+    end
+    local function gui(names)
+        local playerGui = LocalPlayer:FindFirstChild('PlayerGui')
+        -- The live game splits the station and side buttons into separate HUDs.
+        -- Bind the whole visible native component before resolving its children.
+        local alternate, depth
+        if names[1] == 'HUD' and names[2] == 'DefenseInteraction' and names[3] == 'DefenseStation' then
+            alternate, depth = 'HUDHotbar', 3
+        elseif names[1] == 'HUD' and names[2] == 'Left' and names[3] == 'Buttons'
+            and names[4] == 'Grid' and names[5] == 'Forfeit' then
+            alternate, depth = 'HUDSideButtons', 5
+        end
+        if not alternate then return path(playerGui, names) end
+        local selected
+        for _, rootName in ipairs({'HUD', alternate}) do
+            local root = playerGui and playerGui:FindFirstChild(rootName)
+            local component = root
+            for i = 2, depth do component = component and component:FindFirstChild(names[i]) end
+            if visible(component) then
+                if selected then return nil, true end
+                selected = root
+            end
+        end
+        local node = selected
+        for i = 2, #names do node = node and node:FindFirstChild(names[i]) end
+        return node, false
     end
     -- A generic Raid result latch can outlive its UI. Defense uses its current
     -- native window plus RunOver and its identity-checked server snapshot.
@@ -20548,6 +20573,8 @@ return P
         local now = os.clock()
         if now < (flow.nextPlacementAt or 0) then status('Waiting for reserve placement acknowledgment...'); return false end
         flow.nextPlacementAt = now + 1.5
+        local station, ambiguous = gui({'HUD','DefenseInteraction','DefenseStation'})
+        if ambiguous then status('Multiple native reserve menus are visible; waiting for one current outpost menu.'); return false end
         local position = c.state:GetAttribute('DefensePost_'..flow.lane)
         if typeof(position) ~= 'Vector3' then status('Waiting for the selected Defense outpost...'); return false end
         local root = getCharacterRoot()
@@ -20555,7 +20582,6 @@ return P
             teleportCharacterTo(position + Vector3.new(0, 2, 0), position, owns)
         end
         if not owns() then return false end
-        local station = gui({'HUD','DefenseInteraction','DefenseStation'})
         if not visible(station) then
             for _, prompt in ipairs(workspace:GetDescendants()) do
                 if prompt:IsA('ProximityPrompt') and prompt.Name == 'ManageGuards' and prompt.Enabled
@@ -21023,7 +21049,22 @@ return P
         if not boons(c, flow, owns) then return false end
         if not owns() or not place(c, flow, owns) then return false end
         if not owns() then return false end
-        if enabled(UI.DefensePlaceToggle) and visible(gui({'HUD','DefenseInteraction','DefenseStation'})) then
+        local station, ambiguous = gui({'HUD','DefenseInteraction','DefenseStation'})
+        if enabled(UI.DefensePlaceToggle) and ambiguous then
+            status('Multiple native reserve menus are visible; waiting before resuming combat.')
+            return false
+        end
+        if enabled(UI.DefensePlaceToggle) and visible(station) then
+            if os.clock() < (flow.nextStationCloseAt or 0) then
+                status('Reserves confirmed; waiting for the native outpost menu to close...')
+                return false
+            end
+            flow.nextStationCloseAt = os.clock() + 1.5
+            if activate({'HUD','DefenseInteraction','DefenseStation','Motion','Close','Button'}, owns) then
+                status('Reserves confirmed; closing the native outpost menu...')
+                return false
+            end
+            if not owns() then return false end
             local position = c.state:GetAttribute('DefensePost_'..tostring(flow.lane))
             if typeof(position) == 'Vector3' then teleportCharacterTo(position + Vector3.new(30,2,0), position, owns) end
             status('Reserves confirmed; leaving the outpost menu...')
