@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Present Streaming fix1. Run this complete bundle.
+-- Cosmic Hub v7.8.16 Dungeon Recovery fix1. Run this complete bundle.
 -- BEGIN COSMIC EVENT CANCEL FIX1 UPGRADE
 -- The original bootstrap refuses duplicate launches. Replace only this game's old Cosmic session.
 do
@@ -131,7 +131,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_present_stream_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_dungeon_recovery_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -21091,7 +21091,7 @@ local phases={new=1,selecting=2,selected=3,starting=4,admitted=5,terminal=6,retr
 local fields={version=true,gameId=true,userId=true,id=true,rank=true,access=true,phase=true,
  selectionSent=true,startSent=true,retrySent=true,returnSent=true,exitSent=true,fullClear=true,
  lobbyId=true,portalId=true,runId=true,activityId=true,startedAt=true,outcome=true,redGateConfirmed=true,rejectSent=true,rejectRooms=true,
- redGateReentry=true,priorPortalId=true,priorLobbyId=true,redGateReturn=true}
+ redGateReentry=true,priorPortalId=true,priorLobbyId=true,redGateReturn=true,entryPlaceId=true,entryJobId=true}
 local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
 local function text(v)return type(v)=='string'and #v>0 and #v<=256 and not v:find('%c')end
 local function copy(r)local out={};for k,v in pairs(r)do out[k]=v end;return out end
@@ -21109,6 +21109,9 @@ function J.validate(r,userId)
  if r.redGateReentry~=nil and type(r.redGateReentry)~='boolean'then return nil end
  if r.redGateReturn~=nil and type(r.redGateReturn)~='boolean'then return nil end
  for _,k in ipairs({'lobbyId','portalId','runId','activityId','priorPortalId','priorLobbyId'})do if r[k]~=nil and not text(r[k])then return nil end end
+ if r.entryPlaceId~=nil or r.entryJobId~=nil then
+  if not finite(r.entryPlaceId)or r.entryPlaceId<=0 or r.entryPlaceId%1~=0 or not text(r.entryJobId)then return nil end
+ end
  if(r.priorPortalId~=nil or r.priorLobbyId~=nil)and not r.redGateReentry then return nil end
  local phase=phases[r.phase]
  if r.selectionSent and phase<2 or r.startSent and phase<4 then return nil end
@@ -21139,9 +21142,12 @@ function J.validate(r,userId)
  if phase<7 and(r.retrySent or r.returnSent or r.exitSent)then return nil end
  return copy(r)
 end
-function J.new(id,rank,access,userId)
+function J.new(id,rank,access,userId,context)
+ if context~=nil and(type(context)~='table'or not finite(context.placeId)or context.placeId<=0
+  or context.placeId%1~=0 or not text(context.jobId))then return nil end
  return J.validate({version=1,gameId=10778033190,userId=userId,id=id,rank=rank,access=access,phase='new',
-  selectionSent=false,startSent=false,retrySent=false,returnSent=false,fullClear=false},userId)
+  selectionSent=false,startSent=false,retrySent=false,returnSent=false,fullClear=false,
+  entryPlaceId=context and context.placeId,entryJobId=context and context.jobId},userId)
 end
 function J.change(record,updates)
  if type(record)~='table'or type(updates)~='table'then return nil end
@@ -21149,6 +21155,7 @@ function J.change(record,updates)
  for k,v in pairs(updates)do
   if not fields[k]then return nil end
   if(k=='id'or k=='version'or k=='gameId'or k=='userId'or k=='rank'or k=='access')and v~=r[k]then return nil end
+  if(k=='entryPlaceId'or k=='entryJobId')and r[k]~=nil and v~=r[k]then return nil end
   if(k=='runId'or k=='activityId'or k=='startedAt')and r[k]~=nil and v~=r[k]then return nil end
   if(k=='redGateReentry'or k=='priorPortalId'or k=='priorLobbyId'or k=='outcome')and r[k]~=nil and v~=r[k]then return nil end
   if(k=='selectionSent'or k=='startSent'or k=='retrySent'or k=='returnSent'or k=='exitSent'or k=='fullClear'or k=='redGateConfirmed'or k=='rejectSent'or k=='redGateReturn')and r[k]==true and v~=true then return nil end
@@ -21349,7 +21356,7 @@ return function(ports,P,J)
   return s
  end
  local function fresh(o,rank,access,origin)
-  local record=J.new(ports.id(),rank or o.rank,access or o.access,o.userId)
+  local record=J.new(ports.id(),rank or o.rank,access or o.access,o.userId,o.mode=='overworld'and o.entryContext or nil)
   if origin then return record and J.change(record,{redGateReentry=true,priorPortalId=origin.portalId,priorLobbyId=origin.lobbyId})end
   return record
  end
@@ -21528,7 +21535,21 @@ return function(ports,P,J)
    ports.status('Starting the owned Dungeon portal; waiting for native entry.',false)
    return {kind='wait'}
   end
-  if j.selectionSent or j.startSent then return wait('Waiting for the pending Dungeon entry to reconcile; no duplicate request will be sent.',C.recovered==true)end
+  if j.selectionSent or j.startSent then
+   local context=o.entryContext
+   local changedServer=C.recovered and j.entryJobId~=nil and type(context)=='table'
+    and finite(context.placeId)and context.placeId>0 and context.placeId%1==0 and text(context.jobId)
+    and(context.jobId~=j.entryJobId or context.placeId~=j.entryPlaceId)
+   if changedServer then
+    if o.recoveryReady~=true then return wait('Waiting for loaded native state before recovering the previous-server Dungeon entry.')end
+    if not commit(fresh(o,nil,nil,j.redGateReentry and j or nil),o)then return wait('Waiting to preserve the recovered Dungeon entry.')end
+    C.recovered=false
+    return wait('Previous-server Dungeon entry retired; checking a fresh entry next.')
+   end
+   return wait(j.entryJobId==nil
+    and'Pending Dungeon entry has no server identity. Turn Auto Dungeon OFF, then ON to begin a new attempt.'
+    or'Waiting for the pending Dungeon entry to reconcile; no duplicate request will be sent.',C.recovered==true)
+  end
   local allowed,reason=P.entry(j.rank,j.access,o.entry)
   if allowed~=true then return wait(reason,allowed==false)end
   if o.safeFarm==true and o.nearAltar~=true then return wait('Dungeon altar movement paused while Safe Farm is ON.',true)end
@@ -21713,6 +21734,13 @@ return function(E,P,J,newDungeon)
   if not f or type(f.peek)~='function'or type(state)~='table'then return nil,false end
   local ok,value=pcall(f.peek,state);return value,ok
  end
+ local function serverContext()
+  if type(E.serverContext)~='function'then return nil end
+  local ok,c=pcall(E.serverContext)
+  if not ok or type(c)~='table'or not finite(c.placeId)or c.placeId<=0 or c.placeId%1~=0
+   or not text(c.jobId)or c.jobId:find('%c')then return nil end
+  return{placeId=c.placeId,jobId=c.jobId}
+ end
  local function base()
   return R.alive and R.ready==true and E.sessionAlive()and enabled(U.AutoDungeonToggle)
    and H.isCombatRunCurrent('dungeon',D.generation)
@@ -21858,9 +21886,22 @@ return function(E,P,J,newDungeon)
   local s=D.snapshot
   if(o.snapshot and o.snapshot.runId)~=(s and s.runId)or(o.snapshot and o.snapshot.status)~=(s and s.status)
    or(o.snapshot and o.snapshot.startedAtServerTime)~=(s and s.startedAtServerTime)then return false end
-  if o.lobbySource and o.lobbyService then
+  if o.entryContext then
+   local c=serverContext()
+   if not c or c.placeId~=o.entryContext.placeId or c.jobId~=o.entryContext.jobId then return false end
+  end
+  if o.lobbyKnown and o.lobbyService then
+   if path(RS,'Client.services.ClientLobbyService')~=o.lobbyServiceSource then return false end
    local latest,known=peek(o.fusion,o.lobbyService.CurrentLobby)
    if not known or latest~=o.lobbySource then return false end
+  end
+  if o.recoveryReady then
+   if type(E.dataReady)~='function'or E.dataReady()~=true or E.worldId()~='champion_city'
+    or W:GetAttribute('DungeonPortals')~=o.recoveryPortalsRaw or window~=nil or suppressed
+    or(H.raidDowntimeJob and H.raidDowntimeJob~=D.job)or H.raidJoinTransaction
+    or path(RS,'Client.services.ClientTeleportTransitionService')~=o.recoveryDepartureSource then return false end
+   local active,known=peek(o.fusion,o.recoveryDeparture and o.recoveryDeparture.Active)
+   if not known or active~=false then return false end
   end
   return true
  end
@@ -21890,7 +21931,7 @@ return function(E,P,J,newDungeon)
   local state=D.state;local character,root=E.getCharacter(),E.getRoot()
   local o={userId=player.UserId,ready=base()and character~=nil and root~=nil,mode=D.mode,epoch=D.epoch,
    worldEpoch=H.worldCacheEpoch or 0,world=E.worldId(),state=state,character=character,root=root,
-   rank=U.DungeonRankDropdown and U.DungeonRankDropdown.Value,access=access(),repeatRun=enabled(U.DungeonRepeatToggle),returnOnEnd=enabled(U.DungeonReturnOnEndToggle),redGateRepeat=enabled(U.DungeonRedGateRepeatToggle),
+   rank=U.DungeonRankDropdown and U.DungeonRankDropdown.Value,access=access(),entryContext=serverContext(),repeatRun=enabled(U.DungeonRepeatToggle),returnOnEnd=enabled(U.DungeonReturnOnEndToggle),redGateRepeat=enabled(U.DungeonRedGateRepeatToggle),
    safeFarm=enabled(U.SafeFarmToggle),room=player:GetAttribute('DungeonRoom'),activityId=state and state:GetAttribute('ActivityId')}
   o.floorRaw=state and state:GetAttribute('Dungeon')
   if type(o.floorRaw)=='string'and #o.floorRaw<=262144 then
@@ -21908,7 +21949,7 @@ return function(E,P,J,newDungeon)
    and not(o.mode=='dungeon'and terminal and window=='MatchResults')then
    o.intentionalHold='Close the native window to continue Auto Dungeon.'
   end
-  local lobby=module('Client.services.ClientLobbyService');o.lobbyService=lobby
+  local lobby,lobbySource=module('Client.services.ClientLobbyService');o.lobbyService=lobby;o.lobbyServiceSource=lobbySource
   local raw,known=peek(f,lobby and lobby.CurrentLobby)
   o.lobbyKnown=known;o.lobbySource=raw
   if known and type(raw)=='table'then
@@ -21928,6 +21969,28 @@ return function(E,P,J,newDungeon)
     state=raw.state,owner=raw.leaderUserId==player.UserId,ready=ready,blocked=blocked}
    local ends=portal and portal.endsAt or raw.countdownEndsAt
    o.lobby.countdownActive=finite(ends)and ends>=E.serverNow()
+  end
+  -- Default nil lobby state is not proof of absence. Recovery is restricted to
+  -- a positively different server plus a complete replicated portal snapshot.
+  if o.mode=='overworld'and o.world=='champion_city'and o.entryContext and known and raw==nil
+   and type(E.dataReady)=='function'and E.dataReady()==true and windowKnown and window==nil
+   and inputKnown and suppressed==false and not H.raidDowntimeJob and not H.raidJoinTransaction then
+   local body=W:GetAttribute('DungeonPortals')
+   if type(body)=='string'and #body<=65536 then
+    local ok,portals=pcall(E.decode,body);local clear=ok and type(portals)=='table';local count=0
+    if clear then for _,portal in pairs(portals)do
+     count+=1
+     if count>128 or type(portal)~='table'or not finite(portal.openerUserId)or portal.openerUserId<=0
+      or portal.openerUserId%1~=0 or portal.openerUserId==player.UserId then clear=false;break end
+    end end
+    if clear then
+     local departure,source=module('Client.services.ClientTeleportTransitionService')
+     local active,activeKnown=peek(f,departure and departure.Active)
+     if activeKnown and active==false then
+      o.recoveryReady=true;o.recoveryPortalsRaw=body;o.recoveryDeparture=departure;o.recoveryDepartureSource=source
+     end
+    end
+   end
   end
   o.entry=entry(f)
   local rift=altar();o.altar=rift
@@ -22378,6 +22441,7 @@ end
  local collection=game:GetService('CollectionService')
  local E={Runtime=Runtime,Hub=Hub,UI=UI,combat=CombatState,box=box,workspace=workspace,storage=ReplicatedStorage,
   player=LocalPlayer,gameId=game.GameId,task=task,clock=os.clock,safeRequire=safeRequire,
+  serverContext=function()return{placeId=game.PlaceId,jobId=game.JobId}end,
   getCharacter=getCharacter,getRoot=getCharacterRoot,remote=getNetworkRemote,position=Vector3.new,
   finitePosition=isFiniteVector3,pivot=teleportCharacterTo,anchor=chestPromptAnchor,kind=typeof,
   sessionAlive=isCurrentHubSessionAlive,enemyPosition=getEcsEnemyPosition,
