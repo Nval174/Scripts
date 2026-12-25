@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Defense UI fix1. Run this complete bundle.
+-- Cosmic Hub v7.8.16 Event Instance Exit fix1. Run the complete bundle.
 -- BEGIN COSMIC EVENT CANCEL FIX1 UPGRADE
 -- The original bootstrap refuses duplicate launches. Replace only this game's old Cosmic session.
 do
@@ -131,7 +131,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_defense_ui_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_event_exit_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -23970,7 +23970,7 @@ end
  end
  native=newNative({gameId=game.GameId,userId=LocalPlayer.UserId,observe=function()return observe(false)end,module=module,moduleCurrent=moduleCurrent,
   prepare=function(e,owner)
-   if not F.worldTripReady()then return false end
+   if e.kind~='leave'and not F.worldTripReady()then return false end
    if not owner()or type(Hub.savePersistentTogglesState)~='function'then return false end
    local b=ownedBody();local m=b and b.journal and b.journal.resumeMode
    if Hub.savePersistentTogglesState(m~='none'and m or nil)~=true or not owner()then return false end
@@ -24852,7 +24852,7 @@ startCombatLoop = function(mode)
 
     local statusParagraph = ({ farm = UI.farmStatusParagraph, boss = UI.bossStatusParagraph,
         raid = UI.raidStatusParagraph, tower = UI.towerStatusParagraph, defense = UI.defenseStatusParagraph, dungeon = UI.dungeonStatusParagraph, event = UI.eventStatusParagraph })[mode]
-    setParagraphText(statusParagraph, L("Iniciando combate...", "Starting combat..."))
+    if mode ~= "event" then setParagraphText(statusParagraph, L("Iniciando combate...", "Starting combat...")) end
 
     CombatState.lastTickAt = os.clock()
     local worker = task.spawn(function()
