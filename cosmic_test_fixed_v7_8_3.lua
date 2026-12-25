@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Event Cancel fix1. Run this complete bundle.
+-- Cosmic Hub v7.8.16 Storm Re-entry fix1. Run this complete bundle.
 -- BEGIN COSMIC EVENT CANCEL FIX1 UPGRADE
 -- The original bootstrap refuses duplicate launches. Replace only this game's old Cosmic session.
 do
@@ -131,7 +131,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_event_cancel_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_storm_reentry_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -22623,6 +22623,18 @@ function A.prepare(now,switches,history,pending,owner,origin)
  local candidate=P.window(now,switches,history,owner.userId);if not candidate then return nil end
  return A.admit(candidate,history,pending,owner,origin)
 end
+function A.reenter(candidate,history,pending,owner,origin)
+ if type(owner)~='table'or type(pending)~='table'or pending.known~=true or pending.released~=true then return nil end
+ for k in pairs(pending)do if k~='known'and k~='released'and k~='record'and k~='intentId'then return nil end end
+ local prior=J.validate(pending.record,owner.userId,pending.intentId)
+ local c=P.identity(candidate);local h=P.history(history,owner.userId)
+ if not prior or prior.phase~='cancelled'or not c or c.kind~='storm'or prior.event.key~=c.key
+  or not h or h.storm~=c.scheduledAt then return nil end
+ local r=J.create(c,owner,origin)
+ if not r or r.intentId==prior.intentId then return nil end
+ -- Same reservation, fresh explicit owner; no history entry is cleared or rewound.
+ return{history=h,journal=r,intentId=r.intentId,parentIntentId=prior.intentId}
+end
 return A
 
  end)(S,J)
@@ -22754,6 +22766,22 @@ function P.entryAllowed(o,event)
  if not e or type(o)~='table'or o.ready~=true or not positive(o.now)then return false end
  local c=e.kind=='yeti'and yetiWindow(o.yeti,o.now)or e.kind=='storm'and stormWindow(o.storm,o.now)
  return type(c)=='table'and c.key==e.key
+end
+function P.reentryCandidate(o,switches,b,userId)
+ if type(o)~='table'or o.ready~=true or o.mode~='overworld'or type(switches)~='table'or switches.storm~=true
+  or type(b)~='table'or b.gameId~=10778033190 or b.userId~=userId or b.cancelRequested~=true or b.effect~=false
+  or b.outcome~=false or b.goldenConfirmed~=false then return nil end
+ local j=b.journal
+ if type(j)~='table'or j.phase~='cancelled'or j.userId~=userId then return nil end
+ local old=S.identity(j.event);local h=S.history(b.history,userId)
+ if not old or old.kind~='storm'or not h or h.storm~=old.scheduledAt then return nil end
+ local c=o.storm;local native=stormWindow(c,o.now)
+ if not native or native.key~=old.key or o.now<c.event.startsAt or(c.stage~='standing'and c.stage~='golden')then return nil end
+ local p=c.progress
+ if type(p)~='table'or not finite(p.storm)or p.storm<0 or p.storm%1~=0 or p.storm>c.event.id
+  or not finite(p.gifts)or p.gifts<0 or p.gifts%1~=0 or type(p.golden)~='boolean'then return nil end
+ if p.storm==c.event.id and p.golden==true then return nil end
+ return native
 end
 function P.unavailable(o,event,endsAt)
  local e=S.identity(event)
@@ -23204,13 +23232,15 @@ return function(E)
   if b.journal then return commit(b)end
   return false
  end
- local function admit(o,candidate)
+ local function admit(o,candidate,reenter)
   local b=copy();local pref=call(E.settings);local origin=call(E.origin,o)
   if not b or b.effect~=false or not terminal(b.journal)or type(pref)~='table'or not origin then return end
   local owner={userId=E.userId,nonce=E.id(),session=state.session,revision=pref.revision,resumeMode=pref.mode or'none',preferencesKey=pref.key}
-  local transaction=A.admit(candidate,b.history,{known=true,released=call(E.actionsReleased,o)==true,record=b.journal,intentId=b.journal~=false and b.intentId or nil},owner,origin)
+  local admission=reenter and A.reenter or A.admit
+  local transaction=admission(candidate,b.history,{known=true,released=call(E.actionsReleased,o)==true,record=b.journal,intentId=b.journal~=false and b.intentId or nil},owner,origin)
   if not transaction then return end
   local next=V.empty(E.userId);next.history=transaction.history;next.journal=transaction.journal;next.intentId=transaction.intentId
+  next.parentIntentId=transaction.parentIntentId or false
   local native=candidate.kind=='yeti'and o.yeti or o.storm
   next.eventEndsAt=native and(candidate.kind=='yeti'and native.window and native.window.closesAt or candidate.kind=='storm'and native.event and native.event.endsAt)or false
   state.claiming=true
@@ -23263,8 +23293,12 @@ return function(E)
   local b=state.body;local j=b.journal
   if j==false or terminal(j)and b.effect==false then
    if state.held then call(E.release);state.held=false end
-   local c=Policy.candidate(o,call(E.enabled),b.history,E.userId)
-   if c then admit(o,c)else status('Event automation waiting for the next enabled event.')end
+   local c=Policy.candidate(o,call(E.enabled),b.history,E.userId);local reenter=false
+   if not c then c=Policy.reentryCandidate(o,call(E.enabled),b,E.userId);reenter=c~=nil end
+   if c then
+    status(reenter and'Current Storm detected; waiting for native readiness to re-enter.'or'Enabled event detected; preparing its current native state.')
+    admit(o,c,reenter)
+   else status('Event automation waiting for the next enabled event.')end
    return
   end
   if not state.held then call(E.suspend,j,C.owner());state.held=true end
@@ -23286,6 +23320,10 @@ return function(E)
    if o.mode~='overworld'then
     if o.runKnown==true and o.runId==j.origin.runId and o.native and(o.native.canLeave==true or o.native.canReturnLobby==true)then effect('leave',o,{runId=j.origin.runId,mode=j.origin.mode})
     else status('Waiting for native instance leave readiness.')end
+   elseif j.event.kind=='storm'and Policy.entryAllowed(o,j.event)==true and o.storm.event and o.area==o.storm.event.worldId then
+    if call(E.actionsReleased,o)==true and o.native.windowKnown==true and o.native.window==nil and o.native.inputSuppressed==false then
+     advance('event_arrived',{stormId=o.storm.event.id,stormWorld=o.storm.event.worldId})
+    else status('Waiting for native readiness in the current Storm world.')end
    elseif o.area~='champion_city'then
     if o.area then effect('city',o,{targetArea='champion_city'})else status('Current overworld is unconfirmed.')end
    elseif Policy.entryAllowed(o,j.event)then
