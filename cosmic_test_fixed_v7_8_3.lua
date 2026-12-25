@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Dungeon Flow v2. Guarded native Start, passage walking, optional return-and-stop, and preserved prior features. Run the complete bundle.
+-- Cosmic Hub v7.8.16 Dungeon Red Gate v1. A/S red-gate search, native leave and victory Retry, with all prior features. Run the complete bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_dungeon_flow_v2_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_dungeon_red_gate_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -11205,7 +11205,7 @@ end
 Hub.settingsActivationReady = function(id)
     if id == "AutoDungeon" then
         return not Hub.pendingSettingsControls.DungeonRank and not Hub.pendingSettingsControls.DungeonPortalAccess
-            and not Hub.pendingSettingsControls.DungeonRepeat and not Hub.pendingSettingsControls.DungeonReturnOnEnd and Hub.tickDungeonFlow ~= nil
+            and not Hub.pendingSettingsControls.DungeonRepeat and not Hub.pendingSettingsControls.DungeonReturnOnEnd and not Hub.pendingSettingsControls.DungeonRedGateRepeat and Hub.tickDungeonFlow ~= nil
     end
     if id == "AutoDefense" then
         for _, key in ipairs({"DefenseTargetPriority","DefenseGemFirst","DefenseAutoNext","DefenseEarlyNext","DefenseAutoRetry","DefenseAutoPlace",
@@ -12452,13 +12452,22 @@ do
   Title=T('Voltar ao Lobby ao Terminar','Return to Lobby on End'),Default=false,
   Description=T('Volta após o resultado e desliga Auto Dungeon no lobby. Exclusivo com Repetir.','Returns after the result and turns Auto Dungeon OFF in the lobby. Exclusive with Repeat.'),
  })
+ UI.DungeonRedGateRepeatToggle=addHubControl(Tabs.Dungeon,'AddToggle','DungeonRedGateRepeat',{
+  Title=T('Desistir e Repetir sem Red Gate','Forfeit & Repeat if No Red Gate'),Default=false,
+  Description=T('A/S: sai sem Red Gate e abre outro portal na Champion City. Após vitória com Red Gate, usa Retry nativo.','A/S: leaves without a Red Gate and opens another portal in Champion City. After a Red Gate victory, uses native Retry.'),
+ })
  local changingEndAction=false
- local function exclusive(chosen,other)
-  if changingEndAction or chosen.Value~=true or other.Value~=true then return end
-  changingEndAction=true;other:SetValue(false);changingEndAction=false
+ local function exclusive(chosen)
+  if changingEndAction or chosen.Value~=true then return end
+  changingEndAction=true
+  for _,other in ipairs({UI.DungeonRepeatToggle,UI.DungeonReturnOnEndToggle,UI.DungeonRedGateRepeatToggle})do
+   if other~=chosen and other.Value==true then other:SetValue(false)end
+  end
+  changingEndAction=false
  end
- UI.DungeonRepeatToggle:OnChanged(function()exclusive(UI.DungeonRepeatToggle,UI.DungeonReturnOnEndToggle)end)
- UI.DungeonReturnOnEndToggle:OnChanged(function()exclusive(UI.DungeonReturnOnEndToggle,UI.DungeonRepeatToggle)end)
+ UI.DungeonRepeatToggle:OnChanged(function()exclusive(UI.DungeonRepeatToggle)end)
+ UI.DungeonReturnOnEndToggle:OnChanged(function()exclusive(UI.DungeonReturnOnEndToggle)end)
+ UI.DungeonRedGateRepeatToggle:OnChanged(function()exclusive(UI.DungeonRedGateRepeatToggle)end)
  UI.AutoDungeonToggle=addHubControl(Tabs.Dungeon,'AddToggle','AutoDungeon',{
   Title=T('Auto Dungeon','Auto Dungeon'),Default=false,
   Description=T('Abre seu portal e limpa todas as salas e baús antes do chefe. Desligar e ligar inicia um novo ciclo e pode usar outra chave.','Opens your portal and clears every room and chest before the boss. OFF then ON starts a new cycle and can use another key.'),
@@ -21001,10 +21010,11 @@ do
 -- Durable entry intent reducer. No engine calls or fallback values for unknown data.
 local J={}
 local ranks={E=true,D=true,C=true,B=true,A=true,S=true}
-local phases={new=1,selecting=2,selected=3,starting=4,admitted=5,terminal=6,retrying=7,returning=7,returned=8,exiting=7,exited=8}
+local phases={new=1,selecting=2,selected=3,starting=4,admitted=5,terminal=6,retrying=7,returning=7,returned=8,exiting=7,exited=8,rejecting=6,rejected=7}
 local fields={version=true,gameId=true,userId=true,id=true,rank=true,access=true,phase=true,
  selectionSent=true,startSent=true,retrySent=true,returnSent=true,exitSent=true,fullClear=true,
- lobbyId=true,portalId=true,runId=true,activityId=true,startedAt=true,outcome=true}
+ lobbyId=true,portalId=true,runId=true,activityId=true,startedAt=true,outcome=true,redGateConfirmed=true,rejectSent=true,rejectRooms=true,
+ redGateReentry=true,priorPortalId=true,priorLobbyId=true}
 local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
 local function text(v)return type(v)=='string'and #v>0 and #v<=256 and not v:find('%c')end
 local function copy(r)local out={};for k,v in pairs(r)do out[k]=v end;return out end
@@ -21018,7 +21028,10 @@ function J.validate(r,userId)
   or not ranks[r.rank]or(r.access~='public'and r.access~='friends')or not phases[r.phase]then return nil end
  for _,k in ipairs({'selectionSent','startSent','retrySent','returnSent','fullClear'})do if type(r[k])~='boolean'then return nil end end
  if r.exitSent~=nil and type(r.exitSent)~='boolean'then return nil end -- absent in the supported previous v1 format
- for _,k in ipairs({'lobbyId','portalId','runId','activityId'})do if r[k]~=nil and not text(r[k])then return nil end end
+ if r.redGateConfirmed~=nil and type(r.redGateConfirmed)~='boolean'or r.rejectSent~=nil and type(r.rejectSent)~='boolean'then return nil end
+ if r.redGateReentry~=nil and type(r.redGateReentry)~='boolean'then return nil end
+ for _,k in ipairs({'lobbyId','portalId','runId','activityId','priorPortalId','priorLobbyId'})do if r[k]~=nil and not text(r[k])then return nil end end
+ if(r.priorPortalId~=nil or r.priorLobbyId~=nil)and not r.redGateReentry then return nil end
  local phase=phases[r.phase]
  if r.selectionSent and phase<2 or r.startSent and phase<4 then return nil end
  if r.phase=='selecting'and not r.selectionSent or r.phase=='starting'and not r.startSent then return nil end
@@ -21026,9 +21039,16 @@ function J.validate(r,userId)
   if not text(r.runId)or not text(r.activityId)or not finite(r.startedAt)or r.startedAt<=0
    or activityRank(r.activityId)~=r.rank then return nil end
  elseif r.runId~=nil or r.activityId~=nil or r.startedAt~=nil or r.fullClear then return nil end
- if phase>=6 then
+ local rejected=r.phase=='rejecting'or r.phase=='rejected'
+ if rejected then
+  local normal=r.rank=='A'and 25 or r.rank=='S'and 30 or nil
+  if not normal or r.rejectRooms~=normal or r.rejectSent~=true or r.redGateConfirmed==true
+   or(r.outcome~=nil and r.outcome~='defeat')or r.retrySent or r.returnSent or r.exitSent then return nil end
+ elseif r.rejectSent or r.rejectRooms~=nil then return nil
+ elseif phase>=6 then
   if r.outcome~='victory'and r.outcome~='defeat'then return nil end
  elseif r.outcome~=nil then return nil end
+ if r.redGateConfirmed and(phase<5 or(r.rank~='A'and r.rank~='S'))then return nil end
  if r.retrySent and r.returnSent or r.exitSent and(r.retrySent or r.returnSent)then return nil end
  if r.retrySent or r.returnSent then
   if r.outcome~='victory'or not r.fullClear or phase<7 then return nil end
@@ -21051,7 +21071,9 @@ function J.change(record,updates)
   if not fields[k]then return nil end
   if(k=='id'or k=='version'or k=='gameId'or k=='userId'or k=='rank'or k=='access')and v~=r[k]then return nil end
   if(k=='runId'or k=='activityId'or k=='startedAt')and r[k]~=nil and v~=r[k]then return nil end
-  if(k=='selectionSent'or k=='startSent'or k=='retrySent'or k=='returnSent'or k=='exitSent'or k=='fullClear')and r[k]==true and v~=true then return nil end
+  if(k=='redGateReentry'or k=='priorPortalId'or k=='priorLobbyId'or k=='outcome')and r[k]~=nil and v~=r[k]then return nil end
+  if(k=='selectionSent'or k=='startSent'or k=='retrySent'or k=='returnSent'or k=='exitSent'or k=='fullClear'or k=='redGateConfirmed'or k=='rejectSent')and r[k]==true and v~=true then return nil end
+  if k=='rejectRooms'and r[k]~=nil and v~=r[k]then return nil end
   r[k]=v
  end
  if not phases[r.phase]or phases[r.phase]<phases[record.phase]then return nil end
@@ -21059,7 +21081,7 @@ function J.change(record,updates)
 end
 function J.rollbackUnsent(record,before,kind)
  local changes={select={phase='selecting',selectionSent=true},start={phase='starting',startSent=true},
-  retry={phase='retrying',retrySent=true},lobby={phase='returning',returnSent=true},exit={phase='exiting',exitSent=true}}
+  retry={phase='retrying',retrySent=true},lobby={phase='returning',returnSent=true},exit={phase='exiting',exitSent=true},reject={phase='rejecting',rejectSent=true,rejectRooms=type(record)=='table'and record.rejectRooms or nil}}
  if not changes[kind]or type(before)~='table'or type(record)~='table'then return nil end
  local expected=J.change(before,changes[kind]);local prior=J.validate(before,before.userId)
  if not expected or not prior then return nil end
@@ -21130,6 +21152,14 @@ function P.floor(raw)
  if #queue~=#f.rooms then return nil end
  table.sort(f.rooms,function(a,b)return a.id<b.id end)
  return f
+end
+function P.redGate(rank,f)
+ local normal=rank=='A'and 25 or rank=='S'and 30 or nil
+ if not normal or type(f)~='table'or type(f.rooms)~='table'then return nil end
+ if f.totalRooms==normal+1 then return true end
+ if f.totalRooms~=normal then return nil end
+ for _,r in ipairs(f.rooms)do if r.kind=='red_gate'then return nil end end
+ return false
 end
 function P.fullClear(f)
  if type(f)~='table'or not f.byId or #f.rooms~=f.totalRooms or not f.hasKey or not f.gate
@@ -21238,8 +21268,15 @@ return function(ports,P,J)
    or not P.activity(s.activityId)then return nil end
   return s
  end
- local function fresh(o,rank,access)
-  return J.new(ports.id(),rank or o.rank,access or o.access,o.userId)
+ local function fresh(o,rank,access,origin)
+  local record=J.new(ports.id(),rank or o.rank,access or o.access,o.userId)
+  if origin then return record and J.change(record,{redGateReentry=true,priorPortalId=origin.portalId,priorLobbyId=origin.lobbyId})end
+  return record
+ end
+ local function redEnabled(o)
+  if o.redGateRepeat~=true then return false end
+  if not ports.authorized then return true end
+  local ok,allowed=pcall(ports.authorized,'reentry',o);return ok and allowed==true
  end
  local function load(o)
   if C.loaded then return C.journal~=nil end
@@ -21269,6 +21306,7 @@ return function(ports,P,J)
  local function dispatch(kind,payload,o)
   local owns=owner(o)
   if not owns()then return false,'unsent'end
+  if ports.authorized then local ok,allowed=pcall(ports.authorized,kind,o);if not ok or allowed~=true then return false,'unsent'end end
   local ok,sent,receipt=pcall(ports.dispatch,kind,payload,owns,o)
   -- This records transport only. A synchronous native acknowledgement may
   -- retire the captured lease after dispatch; it must not erase the sent latch.
@@ -21338,14 +21376,29 @@ return function(ports,P,J)
  end
  local function overworld(o)
   local j=C.journal
+  if j.rejectSent and j.outcome=='defeat'then ports.stop('Dungeon defeat confirmed after the pending forfeit; stopped.');return{kind='wait'}end
+  if j.redGateReentry and not redEnabled(o)then ports.stop('Red-gate reentry cancelled; Auto Dungeon is OFF.');return{kind='wait'}end
+  if j.phase=='rejecting'or j.phase=='rejected'then
+   if j.phase=='rejecting'and not commit(J.change(j,{phase='rejected'}),o)then return wait('Could not preserve the confirmed no-red-gate return.')end
+   if not redEnabled(o)then ports.stop('Red-gate search stopped after returning.');return{kind='wait'}end
+   if o.world~='champion_city'then
+    if not text(o.world)then return wait('Waiting for the returned overworld identity.')end
+    if o.safeFarm then return wait('Champion City travel paused while Safe Farm is ON.',true)end
+    if ports.clock()>=(C.nextCityAt or 0)then C.nextCityAt=ports.clock()+5;dispatch('altar',{},o)end
+    return wait('Returning to Champion City before opening another Dungeon.')
+   end
+   if not commit(fresh(o,nil,nil,j),o)then return wait('Could not preserve the next red-gate search entry.')end
+   if not redEnabled(o)then ports.stop('Red-gate reentry cancelled; Auto Dungeon is OFF.');return{kind='wait'}end
+   C.pending=nil;C.redGateCheck=nil;return wait('Champion City confirmed; preparing the next red-gate search portal.')
+  end
   if j.phase=='exiting'or j.phase=='exited'then
    if j.phase=='exiting'and not commit(J.change(j,{phase='exited'}),o)then return wait('Could not preserve the confirmed Dungeon exit.')end
    ports.stop('Returned to lobby after Dungeon end; Auto Dungeon is OFF.');return{kind='wait'}
   end
   if j.phase=='returning'or j.phase=='returned'then
-   if not o.repeatRun then ports.stop('Dungeon repeat stopped after returning.');return {kind='wait'}end
+   if not o.repeatRun and not o.redGateRepeat then ports.stop('Dungeon repeat stopped after returning.');return {kind='wait'}end
    if j.phase~='returned'and not commit(J.change(j,{phase='returned'}),o)then return wait('Could not preserve the confirmed Dungeon return.')end
-   if not commit(fresh(o),o)then return wait('Could not preserve the next Dungeon entry.')end
+   if not commit(fresh(o,nil,nil,o.redGateRepeat and j.redGateConfirmed and j or nil),o)then return wait('Could not preserve the next Dungeon entry.')end
    C.pending=nil;return wait('Dungeon return confirmed; preparing the next selected rank.')
   end
   if j.phase=='admitted'or j.phase=='terminal'or j.phase=='retrying'then
@@ -21354,6 +21407,9 @@ return function(ports,P,J)
   if o.lobbyKnown~=true then return wait('Waiting for native Dungeon party observations.')end
   local lobby=o.lobby
   if lobby then
+   if j.redGateReentry and(not j.selectionSent or j.priorPortalId and lobby.portalId==j.priorPortalId or j.priorLobbyId and lobby.id==j.priorLobbyId)then
+    return wait('Waiting for the previous Dungeon portal to clear before a fresh selection.',true)
+   end
    local solo=lobby.solo==true and j.rank=='E'and o.entry and o.entry.access=='trial'
    if lobby.owner~=true or lobby.rank~=j.rank or(lobby.access~=j.access and not solo)then
     return wait('Resolve the existing party or mismatched Dungeon selection before entry.',true)
@@ -21411,7 +21467,8 @@ return function(ports,P,J)
    ports.status('Returning to lobby after Dungeon end; Auto Dungeon will turn OFF on arrival.',false)
    return{kind='wait'}
   end
-  if not o.repeatRun or s.status~='victory'or not j.fullClear then
+  local redMode=o.redGateRepeat==true and(j.rank=='A'or j.rank=='S')
+  if not(o.repeatRun or redMode and j.redGateConfirmed)or s.status~='victory'or not j.fullClear then
    local label=s.status=='defeat'and'Dungeon defeat confirmed; stopped at results.'
     or not j.fullClear and'Dungeon result confirmed; full clear was not confirmed. Stopped for review.'
     or'Dungeon complete; stopped at results.'
@@ -21420,6 +21477,7 @@ return function(ports,P,J)
   if o.resultReady~=true then return wait('Waiting for native Dungeon results and presentation to settle.')end
   local changed=o.rank~=j.rank or o.access~=j.access
   if not changed and o.retryReady==nil then return wait('Native Dungeon Retry availability is unconfirmed.')end
+  if redMode and not changed and o.retryReady~=true then return wait('Waiting for native Retry after the red-gate clear; no fresh portal will be substituted.')end
   if not changed and o.retryReady==true then
    local requested,reason=request('retry',{phase='retrying',retrySent=true},{},o)
    if not requested then return wait(reason)end
@@ -21434,7 +21492,7 @@ return function(ports,P,J)
  end
  local function dungeon(o)
   local j,s=C.journal,run(o)
-  if not s then return wait('Waiting for the current native Dungeon run identity.')end
+  if not s then C.redGateCheck=nil;return wait('Waiting for the current native Dungeon run identity.')end
   if j.phase=='retrying'then
    if s.status~='ongoing'or s.runId==j.runId or s.startedAtServerTime<=j.startedAt
     or not o.floor or o.floor.opened~=0 or o.floor.hasKey or o.room~=o.floor.entry
@@ -21448,9 +21506,37 @@ return function(ports,P,J)
    if not commit(J.change(j,{phase='admitted',runId=s.runId,activityId=s.activityId,startedAt=s.startedAtServerTime}),o)then return wait('Could not preserve Dungeon admission.')end
    C.pending=nil;j=C.journal
   end
-  if s.runId~=j.runId or s.activityId~=j.activityId or s.startedAtServerTime~=j.startedAt then return wait('The Dungeon run changed without a confirmed admission.')end
-  if s.status~='ongoing'then return results(o,s)end
-  if j.phase~='admitted'or not o.floor then return wait('Waiting for coherent current Dungeon room state.')end
+  if s.runId~=j.runId or s.activityId~=j.activityId or s.startedAtServerTime~=j.startedAt then C.redGateCheck=nil;return wait('The Dungeon run changed without a confirmed admission.')end
+  if j.phase=='rejecting'or j.phase=='rejected'then
+   if s.status=='defeat'or j.outcome=='defeat'then
+    if j.outcome~='defeat'and not commit(J.change(j,{outcome='defeat'}),o)then return wait('Could not preserve the defeat after the pending forfeit.')end
+    ports.stop('Dungeon defeat confirmed after the pending forfeit; stopped.');return{kind='wait'}
+   end
+   if o.rejectRefused then return wait('Native no-red-gate forfeit was refused; pending departure needs manual review.',true)end
+   return wait('No-red-gate forfeit requested; waiting for confirmed return.',C.recovered==true)
+  end
+  if s.status~='ongoing'then C.redGateCheck=nil;return results(o,s)end
+  if j.phase~='admitted'or not o.floor then C.redGateCheck=nil;return wait('Waiting for coherent current Dungeon room state.')end
+  if o.redGateRepeat==true and(j.rank=='A'or j.rank=='S')then
+   if not o.floor.byId[o.room]then C.redGateCheck=nil;return wait('Waiting for current Dungeon room membership before checking the red gate.')end
+   local red=P.redGate(j.rank,o.floor)
+   if red==nil or j.redGateConfirmed and red~=true then C.redGateCheck=nil;return wait('Waiting for a consistent A/S Dungeon room total.')end
+   local check=C.redGateCheck;local now=ports.clock()
+   if not check or check.run~=j.runId or check.started~=j.startedAt or check.total~=o.floor.totalRooms then
+    C.redGateCheck={run=j.runId,started=j.startedAt,total=o.floor.totalRooms,at=now}
+    return wait('Checking the Dungeon room total for a red gate.')
+   end
+   if now-check.at<.5 then return wait('Confirming the Dungeon room total for a red gate.')end
+   if red==false then
+    local requested,reason=request('reject',{phase='rejecting',rejectSent=true,rejectRooms=o.floor.totalRooms},{},o)
+    if not requested then return wait(reason)end
+    return wait('No red gate in this Dungeon; returning to Champion City for a new portal.')
+   end
+   if not j.redGateConfirmed then
+    if not commit(J.change(j,{redGateConfirmed=true}),o)then return wait('Could not preserve the current red-gate Dungeon receipt.')end
+    j=C.journal
+   end
+  else C.redGateCheck=nil end
   if P.fullClear(o.floor)and not j.fullClear then
    if not commit(J.change(j,{fullClear=true}),o)then return wait('Could not preserve the full-clear boss admission checkpoint.')end
   end
@@ -21463,10 +21549,10 @@ return function(ports,P,J)
   local revision=self.revision
   local ok,result=pcall(function()
    local o=ports.observe()
-   if type(o)~='table'or o.ready~=true then return wait('Waiting for loaded Dungeon observations.')end
-   if type(o.intentionalHold)=='string'then return wait(o.intentionalHold,true)end
-   if ports.current(o)~=true then return wait('Waiting for loaded Dungeon observations.')end
-   if o.mode~='overworld'and o.mode~='dungeon'then return wait('Waiting for a supported Dungeon or overworld context.')end
+   if type(o)~='table'or o.ready~=true then self.redGateCheck=nil;return wait('Waiting for loaded Dungeon observations.')end
+   if type(o.intentionalHold)=='string'then self.redGateCheck=nil;return wait(o.intentionalHold,true)end
+   if ports.current(o)~=true then self.redGateCheck=nil;return wait('Waiting for loaded Dungeon observations.')end
+   if o.mode~='overworld'and o.mode~='dungeon'then self.redGateCheck=nil;return wait('Waiting for a supported Dungeon or overworld context.')end
    if not load(o)then
     return wait(C.recordBlocked and'Dungeon entry record is invalid; use a deliberate OFF/ON cycle to start again.'
      or'Waiting for verified Dungeon entry storage.',C.recordBlocked==true)
@@ -21484,17 +21570,17 @@ return function(ports,P,J)
      return wait('Unsent Dungeon request reconciled; rechecking native readiness.')
     end
    end
-   if o.mode=='overworld'then return overworld(o)end
+   if o.mode=='overworld'then self.redGateCheck=nil;return overworld(o)end
    if o.mode=='dungeon'then return dungeon(o)end
    return wait('Waiting for a supported Dungeon or overworld context.')
   end)
   if self.revision~=revision then return {kind='wait'}end
   self.busy=false
-  if not ok then return wait('Dungeon observations or native action failed; waiting for verified state.')end
+  if not ok then self.redGateCheck=nil;return wait('Dungeon observations or native action failed; waiting for verified state.')end
   return result
  end
  function C:reset(manual)
-  self.revision+=1;self.busy=false;self.pending=nil;self.fight=nil;self.loaded=false;self.journal=nil;self.progress=nil;self.manual=manual==true;self.recovered=false;self.recordBlocked=false;self.nextEntryAttemptAt=nil;self.unsent=nil
+  self.revision+=1;self.busy=false;self.pending=nil;self.fight=nil;self.loaded=false;self.journal=nil;self.progress=nil;self.manual=manual==true;self.recovered=false;self.recordBlocked=false;self.nextEntryAttemptAt=nil;self.unsent=nil;self.redGateCheck=nil;self.nextCityAt=nil
  end
  function C:fightOwner()
   local held=self.fight
@@ -21672,7 +21758,7 @@ return function(E,P,J,newDungeon)
   end
   local inputAllowed=(window==nil and not suppressed)or(o.mode=='overworld'and window=='DungeonSelect')
    or(o.mode=='dungeon'and terminal and window=='MatchResults')
-   or(o.mode=='overworld'and window==nil and suppressed and ownedCover)
+   or(window==nil and suppressed and ownedCover and(o.mode=='overworld'or o.mode=='dungeon'and o.departureKind=='reject'))
   if not inputAllowed then return false end
   local s=D.snapshot
   if(o.snapshot and o.snapshot.runId)~=(s and s.runId)or(o.snapshot and o.snapshot.status)~=(s and s.status)
@@ -21709,7 +21795,7 @@ return function(E,P,J,newDungeon)
   local state=D.state;local character,root=E.getCharacter(),E.getRoot()
   local o={userId=player.UserId,ready=base()and character~=nil and root~=nil,mode=D.mode,epoch=D.epoch,
    worldEpoch=H.worldCacheEpoch or 0,world=E.worldId(),state=state,character=character,root=root,
-   rank=U.DungeonRankDropdown and U.DungeonRankDropdown.Value,access=access(),repeatRun=enabled(U.DungeonRepeatToggle),returnOnEnd=enabled(U.DungeonReturnOnEndToggle),
+   rank=U.DungeonRankDropdown and U.DungeonRankDropdown.Value,access=access(),repeatRun=enabled(U.DungeonRepeatToggle),returnOnEnd=enabled(U.DungeonReturnOnEndToggle),redGateRepeat=enabled(U.DungeonRedGateRepeatToggle),
    safeFarm=enabled(U.SafeFarmToggle),room=player:GetAttribute('DungeonRoom'),activityId=state and state:GetAttribute('ActivityId')}
   o.floorRaw=state and state:GetAttribute('Dungeon')
   if type(o.floorRaw)=='string'and #o.floorRaw<=262144 then
@@ -21756,6 +21842,7 @@ return function(E,P,J,newDungeon)
   D.observation=o
   local journal=D.controller and D.controller.journal
   o.startRefused=journal and D.refusedEntryId==journal.id or false
+  o.rejectRefused=journal and D.refusedRejectId==journal.id or false
   return o
  end
  local function nativeCall(name,method,args,current,mark)
@@ -21778,9 +21865,30 @@ return function(E,P,J,newDungeon)
  end
  function D.ownsSuspendedWorker(worker)return D.activeCalls[worker]==true end
  function D.ports.authorized(kind,o)
-  if kind=='exit'then return enabled(U.DungeonReturnOnEndToggle)==true and not enabled(U.DungeonRepeatToggle)end
+  local red=enabled(U.DungeonRedGateRepeatToggle)==true
+  local repeatOn=enabled(U.DungeonRepeatToggle)==true
+  local returnOn=enabled(U.DungeonReturnOnEndToggle)==true
+  if kind=='reentry'or(kind=='select'or kind=='start')and D.controller.journal and D.controller.journal.redGateReentry then return red and not repeatOn and not returnOn end
+  if kind=='reject'then return red and not repeatOn and not returnOn end
+  if kind=='exit'then return returnOn and not repeatOn and not red end
   if kind~='retry'and kind~='lobby'then return true end
-  return enabled(U.DungeonRepeatToggle)and U.DungeonRankDropdown and U.DungeonRankDropdown.Value==o.rank and access()==o.access
+  local j=D.controller.journal
+  local redRepeat=red and not repeatOn and j and(j.rank=='A'or j.rank=='S')and j.redGateConfirmed==true
+  return not returnOn and(repeatOn and not red or redRepeat)and U.DungeonRankDropdown and U.DungeonRankDropdown.Value==o.rank and access()==o.access
+ end
+ local function rejectBinding(o,current,duringDeparture)
+  if not current()or not D.ports.authorized('reject',o)then return nil end
+  local j=D.controller.journal;local fresh=D.ports.observe()
+  if not j or not current()or fresh.mode~='dungeon'or not fresh.snapshot or fresh.snapshot.status~='ongoing'
+   or fresh.snapshot.runId~=j.runId or fresh.snapshot.activityId~=j.activityId or fresh.snapshot.startedAtServerTime~=j.startedAt
+   or not fresh.floor or not fresh.floor.byId[fresh.room]or not o.floor or fresh.floor.totalRooms~=o.floor.totalRooms or P.redGate(j.rank,fresh.floor)~=false then return nil end
+  local result,resultSource=module('Client.services.ClientMatchResultsService')
+  local departure,source=module('Client.services.ClientTeleportTransitionService')
+  local allowed,known=peek(fresh.fusion,result and result.CanLeaveMatch)
+  local active,activeKnown=peek(fresh.fusion,departure and departure.Active)
+  if not current()or not known or allowed~=true or not activeKnown or type(active)~='boolean'
+   or(active and not duringDeparture)or not departure or type(departure.Depart)~='function'then return nil end
+  return{service=departure,source=source,result=result,resultSource=resultSource}
  end
  local function startBinding(o,current,duringDeparture)
   if not current()then return nil,'Dungeon start ownership changed.'end
@@ -21834,10 +21942,11 @@ return function(E,P,J,newDungeon)
  end
  function D.ports.prepare(kind,current,o)
   if not D.ports.authorized(kind,o)then return false end
-  if kind~='start'and kind~='lobby'and kind~='exit'then return current()end
+  if kind~='start'and kind~='lobby'and kind~='exit'and kind~='reject'then return current()end
   local reason
   local ready=withOwner(o,current,function(owns)
    if kind=='start'then local binding;binding,reason=startBinding(o,owns,false);if not binding then return false end end
+   if kind=='reject'and not rejectBinding(o,owns,false)then reason='Waiting for native no-red-gate forfeit readiness.';return false end
    return(not E.continuation or E.continuation(owns)==true)and owns()and D.ports.authorized(kind,o)
   end)
   return ready,reason
@@ -21875,6 +21984,28 @@ return function(E,P,J,newDungeon)
      end,
     })
     o.departureJob=nil;o.departureSource=nil;o.departureActive=nil
+    return ok and sent
+   elseif kind=='reject'then
+    if not j or j.phase~='rejecting'or not j.rejectSent or not o.floor or j.rejectRooms~=o.floor.totalRooms then return false end
+    local binding=rejectBinding(o,owns,false)
+    local remote=E.remote('MatchResults_LeaveRun')
+    if not binding or not owns()or not remote or not remote:IsA('RemoteEvent')then return false end
+    local sent=false
+    o.departureJob=D.job;o.departureSource=binding.source;o.departureActive=binding.service.Active;o.departureKind='reject'
+    local ok=pcall(binding.service.Depart,{
+     kind='leave',uncovered=false,
+     send=function(token)
+      local latest=rejectBinding(o,owns,true)
+      if not latest or latest.source~=binding.source or latest.resultSource~=binding.resultSource or not owns()then return end
+      local fire=remote.FireServer
+      if type(fire)~='function'or not owns()or not rejectBinding(o,owns,true)then return end
+      mark();fire(remote,token);sent=true
+     end,
+     onRefused=function()
+      if base()and D.controller.journal==j then D.refusedRejectId=j.id end
+     end,
+    })
+    o.departureJob=nil;o.departureSource=nil;o.departureActive=nil;o.departureKind=nil
     return ok and sent
    elseif kind=='retry'or kind=='lobby'or kind=='exit'then
     local exiting=kind=='exit';local phase=exiting and'exiting'or kind=='retry'and'retrying'or'returning'
@@ -21919,6 +22050,10 @@ return function(E,P,J,newDungeon)
   local header='Active rank: '..tostring(active or'unknown')..' | Selected rank: '..tostring(o.rank or'unknown')
    ..' | Entry rank: '..tostring(j and j.rank or'unknown')
   local progress='Room: '..tostring(o.room or'unknown')..' | Chests: '..tostring(floor and floor.opened or'unknown')..'/'..tostring(floor and floor.chests or'unknown')
+  if o.redGateRepeat then
+   local red=P.redGate(active,floor)
+   progress..=' | Total rooms: '..tostring(floor and floor.totalRooms or'unknown')..' | Red Gate: '..(red==true and'yes'or red==false and'no'or'unknown')
+  end
   local warning=floor and floor.bossActive and not(j and j.fullClear)and'\nRemaining rooms and chests were not confirmed before boss entry.'or''
   return header..'\n'..progress..'\n'..message..warning
  end
