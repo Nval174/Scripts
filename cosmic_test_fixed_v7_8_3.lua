@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Dungeon Red Gate v1. A/S red-gate search, native leave and victory Retry, with all prior features. Run the complete bundle.
+-- Cosmic Hub v7.8.16 Dungeon Start Fix 2. Native uncovered Start skips eager local card resolution after the observed pre-send exception. Run the complete bundle.
 local recoverySource = [=[
 -- Runs before the hub waits for LocalPlayer or constructs its UI.
 local mainSource, bootstrapSource = ...
@@ -103,7 +103,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_dungeon_red_gate_v1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_dungeon_start_fix2_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -21971,7 +21971,7 @@ return function(E,P,J,newDungeon)
     local sent=false
     o.departureJob=D.job;o.departureSource=binding.source;o.departureActive=binding.service.Active
     local ok=pcall(binding.service.Depart,{
-     kind='start',destination={gamemodeId='dungeon',activityId=binding.activity,userIds=binding.users},
+     kind='start',uncovered=true,destination={gamemodeId='dungeon',activityId=binding.activity,userIds=binding.users},
      send=function(token)
       local latest=startBinding(o,owns,true)
       if not latest or latest.source~=binding.source or latest.raw~=binding.raw or not owns()then return end
