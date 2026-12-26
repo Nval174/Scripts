@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Event Instance Exit fix2. Run the complete bundle.
+-- Cosmic Hub v7.8.16 Event Cancel fix1. Run this complete bundle.
 -- BEGIN COSMIC EVENT CANCEL FIX1 UPGRADE
 -- The original bootstrap refuses duplicate launches. Replace only this game's old Cosmic session.
 do
@@ -131,7 +131,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_event_exit_fix2_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_event_cancel_fix1_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -1094,24 +1094,21 @@ Hub.indexInstances = function(root, key, accepts, disposable)
         end
         if Runtime.alive and not index.disposed then index.ready = true end
     end)
-    local destroying
-    local function cleanupIndex()
-        if index.disposed then return end
-        index.disposed = true
-        Runtime.disconnect(added)
-        Runtime.disconnect(removed)
-        Runtime.disconnect(destroying)
-        if scan and Runtime.threads[scan] then
-            pcall(Runtime.nativeTask.cancel, scan)
-            Runtime.threads[scan] = nil
+    if disposable then
+        index.dispose = function()
+            if index.disposed then return end
+            index.disposed = true
+            Runtime.disconnect(added)
+            Runtime.disconnect(removed)
+            if scan and Runtime.threads[scan] then
+                pcall(Runtime.nativeTask.cancel, scan)
+                Runtime.threads[scan] = nil
+            end
+            byRoot[key] = nil
+            if next(byRoot) == nil then Hub.instanceIndexes[root] = nil end
+            table.clear(index.members)
         end
-        byRoot[key] = nil
-        if next(byRoot) == nil then Hub.instanceIndexes[root] = nil end
-        table.clear(index.members)
     end
-    local okD, sigD = pcall(function() return root.Destroying end)
-    if okD and sigD then destroying = Runtime.connect(sigD, cleanupIndex, true) end
-    if disposable then index.dispose = cleanupIndex end
     return index
 end
 
@@ -2894,11 +2891,8 @@ local function travelToOverworldWorld(worldId, timeoutSec)
     end)
 
     if ok and typeof(cfOrRes) == "CFrame" then
-        local moved = teleportCharacterTo(cfOrRes)
-        if not moved then
-            return false, L("Teleporte cancelado durante a viagem para ", "Teleport cancelled while traveling to ") .. tostring(worldId)
-        end
         lastTraveledOverworldId = worldId
+        teleportCharacterTo(cfOrRes)
         task.wait(0.35)
         return true, L("Teleportado para ", "Teleported to ") .. tostring(worldId)
     end
@@ -7420,20 +7414,20 @@ Hub.refreshIncomingNetworkListeners = function()
         local remote = getNetworkRemote(name)
         if remote and remote:IsA("RemoteEvent") then
             if binding.remote ~= remote or not binding.connection or not binding.connection.Connected then
-                if binding.connection then Runtime.disconnect(binding.connection) end
+                if binding.connection then binding.connection:Disconnect() end
                 binding.remote = remote
                 binding.connection = Runtime.connect(remote.OnClientEvent, function(...)
                     if name == Config.Remotes.PlayerStoreLiveData and (binding.remote ~= remote or getNetworkRemote(name) ~= remote) then return end
                     local ok, err = pcall(binding.callback, ...)
                     if not ok then Hub.reportError("incoming " .. name, err) end
-                end, binding.inline == true)
+                end)
                 if binding.connection and name == Config.Remotes.PlayerStoreLiveData then
                     if Runtime.dataReadiness then Runtime.dataReadiness.storeBoundAt = os.clock() end
                     requestPlayerStoreSnapshot()
                 end
             end
         elseif binding.connection then
-            Runtime.disconnect(binding.connection)
+            binding.connection:Disconnect()
             binding.connection = nil
             binding.remote = nil
         end
@@ -7441,10 +7435,9 @@ Hub.refreshIncomingNetworkListeners = function()
 end
 
 Hub.bindNetworkListeners = function()
-    local function connectIncoming(remoteName, fn, inline)
+    local function connectIncoming(remoteName, fn)
         local binding = Hub.incomingNetworkBindings[remoteName] or {}
         binding.callback = fn
-        binding.inline = inline == true
         Hub.incomingNetworkBindings[remoteName] = binding
     end
 
@@ -7455,15 +7448,15 @@ Hub.bindNetworkListeners = function()
     connectIncoming(Config.Remotes.EntityTookDamage, function(victimId, damage, _, attackerId)
         if Hub.observeGameplayDamage then pcall(Hub.observeGameplayDamage,victimId,damage,attackerId) end
         if Hub.observeRaidCombatEvent then Hub.observeRaidCombatEvent(victimId, attackerId) end
-    end, true)
+    end)
 
     connectIncoming(Config.Remotes.EntityCombatFeedback, function(entityId)
         if Hub.observeRaidCombatEvent then Hub.observeRaidCombatEvent(entityId, nil) end
-    end, true)
+    end)
 
     connectIncoming(Config.Remotes.KillXPGained, function()
         if Hub.observeRaidCombatEvent then Hub.observeRaidCombatEvent(nil, nil) end
-    end, true)
+    end)
 
     connectIncoming(Config.Remotes.LobbyStateUpdated, function(payload)
         if Hub.observeGameplayLobby then pcall(Hub.observeGameplayLobby,payload) end
@@ -18229,14 +18222,12 @@ return M
     Hub.observeGameplayDamage=function(victim,damage,attacker)
         if not alive() or not enabled(UI.ActivityRecoveryToggle) or not finite(damage) or damage<=0 then return end
         if victim==nil and attacker==nil then return end
-        local now=os.clock()
-        if W.lastDamageAt and now-W.lastDamageAt<0.25 then return end
         local ok,team=pcall(getOwnedChampions)
         if not ok or type(team)~='table' then return end
         for _,champion in ipairs(team)do
             if type(champion)=='table' and champion.ent~=nil then
                 local got,id=pcall(getServerEntityId,champion.ent)
-                if got and id~=nil and (id==victim or id==attacker) and confirmedChampion(champion.ent)then W.lastDamageAt=now;Hub.noteGameplayProgress('damage');return end
+                if got and id~=nil and (id==victim or id==attacker) and confirmedChampion(champion.ent)then Hub.noteGameplayProgress('damage');return end
             end
         end
     end
@@ -19629,7 +19620,6 @@ Hub.setFarmBossAttack = function(flow,enabled,allowRefill)
 end
 Hub.queueFarmBossTravel = function(flow,destination)
     if Hub.raidDowntimeJob then return false end
-    if Hub.Events and Hub.Events.worldTripReady and not Hub.Events.worldTripReady()then return false end
     if flow.lastTravelWorld==destination and flow.lastTravelAt and os.clock()-flow.lastTravelAt<3 then return false end
     local from,character,root=getCurrentOverworldWorldId(),getCharacter(),getCharacterRoot()
     local phase,intent=flow.phase,flow.intent
@@ -20370,6 +20360,7 @@ return P
         for _, name in ipairs(names) do root = root and root:FindFirstChild(name) end
         return root
     end
+    local function gui(names) return path(LocalPlayer:FindFirstChild('PlayerGui'), names) end
     local function visible(node)
         if not node or not node.Parent then return false end
         local cursor = node
@@ -20380,32 +20371,6 @@ return P
             cursor = cursor.Parent
         end
         return cursor == LocalPlayer
-    end
-    local function gui(names)
-        local playerGui = LocalPlayer:FindFirstChild('PlayerGui')
-        -- The live game splits the station and side buttons into separate HUDs.
-        -- Bind the whole visible native component before resolving its children.
-        local alternate, depth
-        if names[1] == 'HUD' and names[2] == 'DefenseInteraction' and names[3] == 'DefenseStation' then
-            alternate, depth = 'HUDHotbar', 3
-        elseif names[1] == 'HUD' and names[2] == 'Left' and names[3] == 'Buttons'
-            and names[4] == 'Grid' and names[5] == 'Forfeit' then
-            alternate, depth = 'HUDSideButtons', 5
-        end
-        if not alternate then return path(playerGui, names) end
-        local selected
-        for _, rootName in ipairs({'HUD', alternate}) do
-            local root = playerGui and playerGui:FindFirstChild(rootName)
-            local component = root
-            for i = 2, depth do component = component and component:FindFirstChild(names[i]) end
-            if visible(component) then
-                if selected then return nil, true end
-                selected = root
-            end
-        end
-        local node = selected
-        for i = 2, #names do node = node and node:FindFirstChild(names[i]) end
-        return node, false
     end
     -- A generic Raid result latch can outlive its UI. Defense uses its current
     -- native window plus RunOver and its identity-checked server snapshot.
@@ -20424,19 +20389,11 @@ return P
         if beforeDispatch then beforeDispatch() end
         return pcall(firesignal, signal)
     end
-    D._modCache = D._modCache or {}
     local function module(names)
-        local key = table.concat(names, '.')
         local instance = path(ReplicatedStorage, names)
-        if not instance or not instance:IsA('ModuleScript') then D._modCache[key] = nil; return nil end
-        local cached = D._modCache[key]
-        if cached and cached.source == instance then return cached.value end
+        if not instance or not instance:IsA('ModuleScript') then return nil end
         local ok, result = pcall(require, instance)
-        if ok and path(ReplicatedStorage, names) == instance then
-            D._modCache[key] = { source = instance, value = result }
-            return result
-        end
-        return nil
+        return ok and result or nil
     end
     local function fusion()
         return module({'Packages','Fusion'})
@@ -20514,12 +20471,7 @@ return P
         if mode() ~= 'defense' or type(snapshot) ~= 'table' or snapshot.gamemodeId ~= 'defense'
             or snapshot.activityId ~= 'default' or type(snapshot.runId) ~= 'string' or snapshot.runId == '' then return end
         if D.runRetired(snapshot.runId) then return end
-        if D.runId and snapshot.runId ~= D.runId then
-            local stale = D.state ~= state() or D.world ~= (Hub.worldCacheEpoch or 0)
-                or (type(D.snapshot) == 'table' and D.snapshot.status ~= 'ongoing')
-            if not stale then return end
-            D.reset()
-        end
+        if D.runId and snapshot.runId ~= D.runId then return end
         D.runId, D.snapshot, D.state, D.world = snapshot.runId, snapshot, state(), Hub.worldCacheEpoch or 0
     end
     local function renderReserves(roster)
@@ -20595,8 +20547,6 @@ return P
         local now = os.clock()
         if now < (flow.nextPlacementAt or 0) then status('Waiting for reserve placement acknowledgment...'); return false end
         flow.nextPlacementAt = now + 1.5
-        local station, ambiguous = gui({'HUD','DefenseInteraction','DefenseStation'})
-        if ambiguous then status('Multiple native reserve menus are visible; waiting for one current outpost menu.'); return false end
         local position = c.state:GetAttribute('DefensePost_'..flow.lane)
         if typeof(position) ~= 'Vector3' then status('Waiting for the selected Defense outpost...'); return false end
         local root = getCharacterRoot()
@@ -20604,24 +20554,13 @@ return P
             teleportCharacterTo(position + Vector3.new(0, 2, 0), position, owns)
         end
         if not owns() then return false end
+        local station = gui({'HUD','DefenseInteraction','DefenseStation'})
         if not visible(station) then
-            local promptIndex = Hub.getWorkspacePromptIndex()
-            local openedPrompt = false
-            for _, prompt in ipairs(Hub.snapshotIndexMembers(promptIndex)) do
-                if prompt:IsDescendantOf(workspace) and prompt.Name == 'ManageGuards' and prompt.Enabled
+            for _, prompt in ipairs(workspace:GetDescendants()) do
+                if prompt:IsA('ProximityPrompt') and prompt.Name == 'ManageGuards' and prompt.Enabled
                     and prompt.Parent and prompt.Parent.Name == 'DefensePost_'..flow.lane then
                     usePrompt(prompt, owns)
-                    openedPrompt = true
                     break
-                end
-            end
-            if not openedPrompt and not promptIndex.ready then
-                for _, prompt in ipairs(workspace:GetDescendants()) do
-                    if prompt:IsA('ProximityPrompt') and prompt.Name == 'ManageGuards' and prompt.Enabled
-                        and prompt.Parent and prompt.Parent.Name == 'DefensePost_'..flow.lane then
-                        usePrompt(prompt, owns)
-                        break
-                    end
                 end
             end
             status('Opening '..flow.lane..' outpost to place reserves...')
@@ -20744,14 +20683,8 @@ return P
             status('Traveling to Champion City for Defense...'); return false
         end
         local found
-        local promptIndex = Hub.getWorkspacePromptIndex()
-        for _, candidate in ipairs(Hub.snapshotIndexMembers(promptIndex)) do
-            if candidate:IsDescendantOf(workspace) and candidate.Name == 'DefensePrompt' and candidate.Enabled then found = candidate; break end
-        end
-        if not found and not promptIndex.ready then
-            for _, candidate in ipairs(workspace:GetDescendants()) do
-                if candidate:IsA('ProximityPrompt') and candidate.Name == 'DefensePrompt' and candidate.Enabled then found = candidate; break end
-            end
+        for _, candidate in ipairs(workspace:GetDescendants()) do
+            if candidate:IsA('ProximityPrompt') and candidate.Name == 'DefensePrompt' and candidate.Enabled then found = candidate; break end
         end
         if not owns() then return false end
         if found then
@@ -20868,7 +20801,7 @@ return P
         end
         if not P.shouldForfeit(c,limit) then flow.harvest=nil;return nil end
         if not flow.harvest or flow.harvest.limit~=limit or flow.harvest.kind~=kind or flow.harvest.endEpoch~=endEpoch then
-            flow.harvest={kind=kind,limit=limit,endEpoch=endEpoch,lastBusyAt=workspace:GetServerTimeNow(),action='wait',reveals=setmetatable({},{__mode='k'})}
+            flow.harvest={kind=kind,limit=limit,endEpoch=endEpoch,lastBusyAt=workspace:GetServerTimeNow(),action='wait',reveals={}}
             flow.forfeitOpened=nil
             holdForfeitAttack(flow,selected)
         end
@@ -21089,22 +21022,7 @@ return P
         if not boons(c, flow, owns) then return false end
         if not owns() or not place(c, flow, owns) then return false end
         if not owns() then return false end
-        local station, ambiguous = gui({'HUD','DefenseInteraction','DefenseStation'})
-        if enabled(UI.DefensePlaceToggle) and ambiguous then
-            status('Multiple native reserve menus are visible; waiting before resuming combat.')
-            return false
-        end
-        if enabled(UI.DefensePlaceToggle) and visible(station) then
-            if os.clock() < (flow.nextStationCloseAt or 0) then
-                status('Reserves confirmed; waiting for the native outpost menu to close...')
-                return false
-            end
-            flow.nextStationCloseAt = os.clock() + 1.5
-            if activate({'HUD','DefenseInteraction','DefenseStation','Motion','Close','Button'}, owns) then
-                status('Reserves confirmed; closing the native outpost menu...')
-                return false
-            end
-            if not owns() then return false end
+        if enabled(UI.DefensePlaceToggle) and visible(gui({'HUD','DefenseInteraction','DefenseStation'})) then
             local position = c.state:GetAttribute('DefensePost_'..tostring(flow.lane))
             if typeof(position) == 'Vector3' then teleportCharacterTo(position + Vector3.new(30,2,0), position, owns) end
             status('Reserves confirmed; leaving the outpost menu...')
@@ -21172,7 +21090,7 @@ local phases={new=1,selecting=2,selected=3,starting=4,admitted=5,terminal=6,retr
 local fields={version=true,gameId=true,userId=true,id=true,rank=true,access=true,phase=true,
  selectionSent=true,startSent=true,retrySent=true,returnSent=true,exitSent=true,fullClear=true,
  lobbyId=true,portalId=true,runId=true,activityId=true,startedAt=true,outcome=true,redGateConfirmed=true,rejectSent=true,rejectRooms=true,
- redGateReentry=true,priorPortalId=true,priorLobbyId=true,redGateReturn=true,entryPlaceId=true,entryJobId=true}
+ redGateReentry=true,priorPortalId=true,priorLobbyId=true,redGateReturn=true}
 local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
 local function text(v)return type(v)=='string'and #v>0 and #v<=256 and not v:find('%c')end
 local function copy(r)local out={};for k,v in pairs(r)do out[k]=v end;return out end
@@ -21190,9 +21108,6 @@ function J.validate(r,userId)
  if r.redGateReentry~=nil and type(r.redGateReentry)~='boolean'then return nil end
  if r.redGateReturn~=nil and type(r.redGateReturn)~='boolean'then return nil end
  for _,k in ipairs({'lobbyId','portalId','runId','activityId','priorPortalId','priorLobbyId'})do if r[k]~=nil and not text(r[k])then return nil end end
- if r.entryPlaceId~=nil or r.entryJobId~=nil then
-  if not finite(r.entryPlaceId)or r.entryPlaceId<=0 or r.entryPlaceId%1~=0 or not text(r.entryJobId)then return nil end
- end
  if(r.priorPortalId~=nil or r.priorLobbyId~=nil)and not r.redGateReentry then return nil end
  local phase=phases[r.phase]
  if r.selectionSent and phase<2 or r.startSent and phase<4 then return nil end
@@ -21223,12 +21138,9 @@ function J.validate(r,userId)
  if phase<7 and(r.retrySent or r.returnSent or r.exitSent)then return nil end
  return copy(r)
 end
-function J.new(id,rank,access,userId,context)
- if context~=nil and(type(context)~='table'or not finite(context.placeId)or context.placeId<=0
-  or context.placeId%1~=0 or not text(context.jobId))then return nil end
+function J.new(id,rank,access,userId)
  return J.validate({version=1,gameId=10778033190,userId=userId,id=id,rank=rank,access=access,phase='new',
-  selectionSent=false,startSent=false,retrySent=false,returnSent=false,fullClear=false,
-  entryPlaceId=context and context.placeId,entryJobId=context and context.jobId},userId)
+  selectionSent=false,startSent=false,retrySent=false,returnSent=false,fullClear=false},userId)
 end
 function J.change(record,updates)
  if type(record)~='table'or type(updates)~='table'then return nil end
@@ -21236,7 +21148,6 @@ function J.change(record,updates)
  for k,v in pairs(updates)do
   if not fields[k]then return nil end
   if(k=='id'or k=='version'or k=='gameId'or k=='userId'or k=='rank'or k=='access')and v~=r[k]then return nil end
-  if(k=='entryPlaceId'or k=='entryJobId')and r[k]~=nil and v~=r[k]then return nil end
   if(k=='runId'or k=='activityId'or k=='startedAt')and r[k]~=nil and v~=r[k]then return nil end
   if(k=='redGateReentry'or k=='priorPortalId'or k=='priorLobbyId'or k=='outcome')and r[k]~=nil and v~=r[k]then return nil end
   if(k=='selectionSent'or k=='startSent'or k=='retrySent'or k=='returnSent'or k=='exitSent'or k=='fullClear'or k=='redGateConfirmed'or k=='rejectSent'or k=='redGateReturn')and r[k]==true and v~=true then return nil end
@@ -21437,7 +21348,7 @@ return function(ports,P,J)
   return s
  end
  local function fresh(o,rank,access,origin)
-  local record=J.new(ports.id(),rank or o.rank,access or o.access,o.userId,o.mode=='overworld'and o.entryContext or nil)
+  local record=J.new(ports.id(),rank or o.rank,access or o.access,o.userId)
   if origin then return record and J.change(record,{redGateReentry=true,priorPortalId=origin.portalId,priorLobbyId=origin.lobbyId})end
   return record
  end
@@ -21616,21 +21527,7 @@ return function(ports,P,J)
    ports.status('Starting the owned Dungeon portal; waiting for native entry.',false)
    return {kind='wait'}
   end
-  if j.selectionSent or j.startSent then
-   local context=o.entryContext
-   local changedServer=C.recovered and j.entryJobId~=nil and type(context)=='table'
-    and finite(context.placeId)and context.placeId>0 and context.placeId%1==0 and text(context.jobId)
-    and(context.jobId~=j.entryJobId or context.placeId~=j.entryPlaceId)
-   if changedServer then
-    if o.recoveryReady~=true then return wait('Waiting for loaded native state before recovering the previous-server Dungeon entry.')end
-    if not commit(fresh(o,nil,nil,j.redGateReentry and j or nil),o)then return wait('Waiting to preserve the recovered Dungeon entry.')end
-    C.recovered=false
-    return wait('Previous-server Dungeon entry retired; checking a fresh entry next.')
-   end
-   return wait(j.entryJobId==nil
-    and'Pending Dungeon entry has no server identity. Turn Auto Dungeon OFF, then ON to begin a new attempt.'
-    or'Waiting for the pending Dungeon entry to reconcile; no duplicate request will be sent.',C.recovered==true)
-  end
+  if j.selectionSent or j.startSent then return wait('Waiting for the pending Dungeon entry to reconcile; no duplicate request will be sent.',C.recovered==true)end
   local allowed,reason=P.entry(j.rank,j.access,o.entry)
   if allowed~=true then return wait(reason,allowed==false)end
   if o.safeFarm==true and o.nearAltar~=true then return wait('Dungeon altar movement paused while Safe Farm is ON.',true)end
@@ -21815,13 +21712,6 @@ return function(E,P,J,newDungeon)
   if not f or type(f.peek)~='function'or type(state)~='table'then return nil,false end
   local ok,value=pcall(f.peek,state);return value,ok
  end
- local function serverContext()
-  if type(E.serverContext)~='function'then return nil end
-  local ok,c=pcall(E.serverContext)
-  if not ok or type(c)~='table'or not finite(c.placeId)or c.placeId<=0 or c.placeId%1~=0
-   or not text(c.jobId)or c.jobId:find('%c')then return nil end
-  return{placeId=c.placeId,jobId=c.jobId}
- end
  local function base()
   return R.alive and R.ready==true and E.sessionAlive()and enabled(U.AutoDungeonToggle)
    and H.isCombatRunCurrent('dungeon',D.generation)
@@ -21874,17 +21764,9 @@ return function(E,P,J,newDungeon)
   return string.format('cosmic_dungeon_entry_v1_%d_%d.json',E.gameId,player.UserId)
  end
  local function ioKey()local name=filename();return name and'__COSMIC_DUNGEON_IO_'..name end
- local function leaseBusy(key)
-  local existing=E.box[key]
-  if not existing then return false end
-  if type(existing)=='table'and type(existing.thread)=='thread'and coroutine.status(existing.thread)=='dead'then
-   E.box[key]=nil;return false
-  end
-  return true
- end
  function D.ports.load()
   local name,key=filename(),ioKey()
-  if not name or leaseBusy(key)or type(E.isfile)~='function'or type(E.readfile)~='function'then return 'unavailable'end
+  if not name or E.box[key]or type(E.isfile)~='function'or type(E.readfile)~='function'then return 'unavailable'end
   local exists,found=pcall(E.isfile,name)
   if not exists or type(found)~='boolean'then return 'unavailable'end
   if not found then return 'missing'end
@@ -21896,14 +21778,12 @@ return function(E,P,J,newDungeon)
  end
  function D.ports.save(record,current)
   local name,key=filename(),ioKey()
-  if not name or leaseBusy(key)or type(E.writefile)~='function'or type(E.readfile)~='function'
+  if not name or E.box[key]or type(E.writefile)~='function'or type(E.readfile)~='function'
    or not J.validate(record,player.UserId)or not current()then return false end
   local lease={};E.box[key]=lease
   -- This file-only helper is deliberately not cancelled with the combat worker.
   -- Its returning owner releases the shared writer; no game action occurs here.
-  local spawnFn=type(E.spawnNative)=='function'and E.spawnNative or E.task.spawn
-  local launched=pcall(spawnFn,function()
-   lease.thread=coroutine.running()
+  E.task.spawn(function()
    local ok,result=pcall(function()
     if not current()then return false end
     local body=E.encode(record)
@@ -21917,10 +21797,6 @@ return function(E,P,J,newDungeon)
    lease.done=true;lease.ok=ok and result==true
    if E.box[key]==lease then E.box[key]=nil end
   end)
-  if not launched then
-   if E.box[key]==lease then E.box[key]=nil end
-   return false
-  end
   local deadline=E.clock()+8
   while not lease.done and current()and E.clock()<deadline do E.task.wait(.03)end
   return lease.done==true and lease.ok==true and current()
@@ -21981,22 +21857,9 @@ return function(E,P,J,newDungeon)
   local s=D.snapshot
   if(o.snapshot and o.snapshot.runId)~=(s and s.runId)or(o.snapshot and o.snapshot.status)~=(s and s.status)
    or(o.snapshot and o.snapshot.startedAtServerTime)~=(s and s.startedAtServerTime)then return false end
-  if o.entryContext then
-   local c=serverContext()
-   if not c or c.placeId~=o.entryContext.placeId or c.jobId~=o.entryContext.jobId then return false end
-  end
-  if o.lobbyKnown and o.lobbyService then
-   if path(RS,'Client.services.ClientLobbyService')~=o.lobbyServiceSource then return false end
+  if o.lobbySource and o.lobbyService then
    local latest,known=peek(o.fusion,o.lobbyService.CurrentLobby)
    if not known or latest~=o.lobbySource then return false end
-  end
-  if o.recoveryReady then
-   if type(E.dataReady)~='function'or E.dataReady()~=true or E.worldId()~='champion_city'
-    or W:GetAttribute('DungeonPortals')~=o.recoveryPortalsRaw or window~=nil or suppressed
-    or(H.raidDowntimeJob and H.raidDowntimeJob~=D.job)or H.raidJoinTransaction
-    or path(RS,'Client.services.ClientTeleportTransitionService')~=o.recoveryDepartureSource then return false end
-   local active,known=peek(o.fusion,o.recoveryDeparture and o.recoveryDeparture.Active)
-   if not known or active~=false then return false end
   end
   return true
  end
@@ -22026,7 +21889,7 @@ return function(E,P,J,newDungeon)
   local state=D.state;local character,root=E.getCharacter(),E.getRoot()
   local o={userId=player.UserId,ready=base()and character~=nil and root~=nil,mode=D.mode,epoch=D.epoch,
    worldEpoch=H.worldCacheEpoch or 0,world=E.worldId(),state=state,character=character,root=root,
-   rank=U.DungeonRankDropdown and U.DungeonRankDropdown.Value,access=access(),entryContext=serverContext(),repeatRun=enabled(U.DungeonRepeatToggle),returnOnEnd=enabled(U.DungeonReturnOnEndToggle),redGateRepeat=enabled(U.DungeonRedGateRepeatToggle),
+   rank=U.DungeonRankDropdown and U.DungeonRankDropdown.Value,access=access(),repeatRun=enabled(U.DungeonRepeatToggle),returnOnEnd=enabled(U.DungeonReturnOnEndToggle),redGateRepeat=enabled(U.DungeonRedGateRepeatToggle),
    safeFarm=enabled(U.SafeFarmToggle),room=player:GetAttribute('DungeonRoom'),activityId=state and state:GetAttribute('ActivityId')}
   o.floorRaw=state and state:GetAttribute('Dungeon')
   if type(o.floorRaw)=='string'and #o.floorRaw<=262144 then
@@ -22044,7 +21907,7 @@ return function(E,P,J,newDungeon)
    and not(o.mode=='dungeon'and terminal and window=='MatchResults')then
    o.intentionalHold='Close the native window to continue Auto Dungeon.'
   end
-  local lobby,lobbySource=module('Client.services.ClientLobbyService');o.lobbyService=lobby;o.lobbyServiceSource=lobbySource
+  local lobby=module('Client.services.ClientLobbyService');o.lobbyService=lobby
   local raw,known=peek(f,lobby and lobby.CurrentLobby)
   o.lobbyKnown=known;o.lobbySource=raw
   if known and type(raw)=='table'then
@@ -22064,28 +21927,6 @@ return function(E,P,J,newDungeon)
     state=raw.state,owner=raw.leaderUserId==player.UserId,ready=ready,blocked=blocked}
    local ends=portal and portal.endsAt or raw.countdownEndsAt
    o.lobby.countdownActive=finite(ends)and ends>=E.serverNow()
-  end
-  -- Default nil lobby state is not proof of absence. Recovery is restricted to
-  -- a positively different server plus a complete replicated portal snapshot.
-  if o.mode=='overworld'and o.world=='champion_city'and o.entryContext and known and raw==nil
-   and type(E.dataReady)=='function'and E.dataReady()==true and windowKnown and window==nil
-   and inputKnown and suppressed==false and not H.raidDowntimeJob and not H.raidJoinTransaction then
-   local body=W:GetAttribute('DungeonPortals')
-   if type(body)=='string'and #body<=65536 then
-    local ok,portals=pcall(E.decode,body);local clear=ok and type(portals)=='table';local count=0
-    if clear then for _,portal in pairs(portals)do
-     count+=1
-     if count>128 or type(portal)~='table'or not finite(portal.openerUserId)or portal.openerUserId<=0
-      or portal.openerUserId%1~=0 or portal.openerUserId==player.UserId then clear=false;break end
-    end end
-    if clear then
-     local departure,source=module('Client.services.ClientTeleportTransitionService')
-     local active,activeKnown=peek(f,departure and departure.Active)
-     if activeKnown and active==false then
-      o.recoveryReady=true;o.recoveryPortalsRaw=body;o.recoveryDeparture=departure;o.recoveryDepartureSource=source
-     end
-    end
-   end
   end
   o.entry=entry(f)
   local rift=altar();o.altar=rift
@@ -22535,8 +22376,7 @@ end
  if typeof(getgenv)=='function'then local ok,value=pcall(getgenv);if ok and type(value)=='table'then box=value end end
  local collection=game:GetService('CollectionService')
  local E={Runtime=Runtime,Hub=Hub,UI=UI,combat=CombatState,box=box,workspace=workspace,storage=ReplicatedStorage,
-  player=LocalPlayer,gameId=game.GameId,task=task,spawnNative=Runtime.nativeTask.spawn,clock=os.clock,safeRequire=safeRequire,
-  serverContext=function()return{placeId=game.PlaceId,jobId=game.JobId}end,
+  player=LocalPlayer,gameId=game.GameId,task=task,clock=os.clock,safeRequire=safeRequire,
   getCharacter=getCharacter,getRoot=getCharacterRoot,remote=getNetworkRemote,position=Vector3.new,
   finitePosition=isFiniteVector3,pivot=teleportCharacterTo,anchor=chestPromptAnchor,kind=typeof,
   sessionAlive=isCurrentHubSessionAlive,enemyPosition=getEcsEnemyPosition,
@@ -22561,9 +22401,6 @@ end
  }
  E.stream=function(position,current)
   if not current()then return false end
-  if type(Hub.awaitMovementStream)=='function'then
-   return Hub.awaitMovementStream(position,2,current,'dungeon')
-  end
   local method=LocalPlayer.RequestStreamAroundAsync
   if type(method)=='function'then pcall(method,LocalPlayer,position,2)end
   return current()
@@ -22786,18 +22623,6 @@ function A.prepare(now,switches,history,pending,owner,origin)
  local candidate=P.window(now,switches,history,owner.userId);if not candidate then return nil end
  return A.admit(candidate,history,pending,owner,origin)
 end
-function A.reenter(candidate,history,pending,owner,origin)
- if type(owner)~='table'or type(pending)~='table'or pending.known~=true or pending.released~=true then return nil end
- for k in pairs(pending)do if k~='known'and k~='released'and k~='record'and k~='intentId'then return nil end end
- local prior=J.validate(pending.record,owner.userId,pending.intentId)
- local c=P.identity(candidate);local h=P.history(history,owner.userId)
- if not prior or prior.phase~='cancelled'or not c or c.kind~='storm'or prior.event.key~=c.key
-  or not h or h.storm~=c.scheduledAt then return nil end
- local r=J.create(c,owner,origin)
- if not r or r.intentId==prior.intentId then return nil end
- -- Same reservation, fresh explicit owner; no history entry is cleared or rewound.
- return{history=h,journal=r,intentId=r.intentId,parentIntentId=prior.intentId}
-end
 return A
 
  end)(S,J)
@@ -22929,22 +22754,6 @@ function P.entryAllowed(o,event)
  if not e or type(o)~='table'or o.ready~=true or not positive(o.now)then return false end
  local c=e.kind=='yeti'and yetiWindow(o.yeti,o.now)or e.kind=='storm'and stormWindow(o.storm,o.now)
  return type(c)=='table'and c.key==e.key
-end
-function P.reentryCandidate(o,switches,b,userId)
- if type(o)~='table'or o.ready~=true or o.mode~='overworld'or type(switches)~='table'or switches.storm~=true
-  or type(b)~='table'or b.gameId~=10778033190 or b.userId~=userId or b.cancelRequested~=true or b.effect~=false
-  or b.outcome~=false or b.goldenConfirmed~=false then return nil end
- local j=b.journal
- if type(j)~='table'or j.phase~='cancelled'or j.userId~=userId then return nil end
- local old=S.identity(j.event);local h=S.history(b.history,userId)
- if not old or old.kind~='storm'or not h or h.storm~=old.scheduledAt then return nil end
- local c=o.storm;local native=stormWindow(c,o.now)
- if not native or native.key~=old.key or o.now<c.event.startsAt or(c.stage~='standing'and c.stage~='golden')then return nil end
- local p=c.progress
- if type(p)~='table'or not finite(p.storm)or p.storm<0 or p.storm%1~=0 or p.storm>c.event.id
-  or not finite(p.gifts)or p.gifts<0 or p.gifts%1~=0 or type(p.golden)~='boolean'then return nil end
- if p.storm==c.event.id and p.golden==true then return nil end
- return native
 end
 function P.unavailable(o,event,endsAt)
  local e=S.identity(event)
@@ -23210,29 +23019,20 @@ return function(E)
   local record=valid(value);if not record then return'corrupt'end
   return'ok',record
  end
- local function leaseBusy()
-  local existing=E.box[key]
-  if not existing then return false end
-  if type(existing)=='table'and type(existing.thread)=='thread'and coroutine.status(existing.thread)=='dead'then
-   E.box[key]=nil;return false
-  end
-  return true
- end
  function Q.load()
-  if not scoped or leaseBusy()then return'unavailable'end
+  if not scoped or E.box[key]~=nil then return'unavailable'end
   local status,value=readDisk()
   if status=='missing'then Q.serial=-1 elseif status=='ok'then Q.serial=value.serial else Q.serial=nil end
   return status,value
  end
  function Q.save(raw,owns)
-  if not scoped or Q.serial==nil or leaseBusy()or type(owns)~='function'or not current(owns)
+  if not scoped or Q.serial==nil or E.box[key]~=nil or type(owns)~='function'or not current(owns)
    or type(E.writefile)~='function'or type(E.spawnNative)~='function'or type(E.encode)~='function'then return nil end
   local record=valid(raw)
   if not record or record.serial~=Q.serial+1 then return nil end
   local expected=Q.serial;local lease={};E.box[key]=lease
   local job={state='pending'}
   local launched=pcall(E.spawnNative,function()
-   lease.thread=coroutine.running()
    local ok,reason=pcall(function()
     if not current(owns)then return'obsolete'end
     local status,before=readDisk()
@@ -23404,15 +23204,13 @@ return function(E)
   if b.journal then return commit(b)end
   return false
  end
- local function admit(o,candidate,reenter)
+ local function admit(o,candidate)
   local b=copy();local pref=call(E.settings);local origin=call(E.origin,o)
   if not b or b.effect~=false or not terminal(b.journal)or type(pref)~='table'or not origin then return end
   local owner={userId=E.userId,nonce=E.id(),session=state.session,revision=pref.revision,resumeMode=pref.mode or'none',preferencesKey=pref.key}
-  local admission=reenter and A.reenter or A.admit
-  local transaction=admission(candidate,b.history,{known=true,released=call(E.actionsReleased,o)==true,record=b.journal,intentId=b.journal~=false and b.intentId or nil},owner,origin)
+  local transaction=A.admit(candidate,b.history,{known=true,released=call(E.actionsReleased,o)==true,record=b.journal,intentId=b.journal~=false and b.intentId or nil},owner,origin)
   if not transaction then return end
   local next=V.empty(E.userId);next.history=transaction.history;next.journal=transaction.journal;next.intentId=transaction.intentId
-  next.parentIntentId=transaction.parentIntentId or false
   local native=candidate.kind=='yeti'and o.yeti or o.storm
   next.eventEndsAt=native and(candidate.kind=='yeti'and native.window and native.window.closesAt or candidate.kind=='storm'and native.event and native.event.endsAt)or false
   state.claiming=true
@@ -23465,12 +23263,8 @@ return function(E)
   local b=state.body;local j=b.journal
   if j==false or terminal(j)and b.effect==false then
    if state.held then call(E.release);state.held=false end
-   local c=Policy.candidate(o,call(E.enabled),b.history,E.userId);local reenter=false
-   if not c then c=Policy.reentryCandidate(o,call(E.enabled),b,E.userId);reenter=c~=nil end
-   if c then
-    status(reenter and'Current Storm detected; waiting for native readiness to re-enter.'or'Enabled event detected; preparing its current native state.')
-    admit(o,c,reenter)
-   else status('Event automation waiting for the next enabled event.')end
+   local c=Policy.candidate(o,call(E.enabled),b.history,E.userId)
+   if c then admit(o,c)else status('Event automation waiting for the next enabled event.')end
    return
   end
   if not state.held then call(E.suspend,j,C.owner());state.held=true end
@@ -23483,10 +23277,6 @@ return function(E)
   if type(o)~='table'or o.ready~=true then status('Waiting for confirmed player and game readiness.');return end
   local deadline=Policy.observedDeadline(o,j.event)
   if deadline and b.eventEndsAt~=deadline then local next=copy();next.eventEndsAt=deadline;commit(next);return end
-  if o.mode=='overworld'and(j.phase=='reserved'or j.phase=='departing'or j.phase=='boss_watch'or j.phase=='returning')
-   and type(E.worldTravelReady)=='function'and call(E.worldTravelReady,o)~=true then
-   status('Waiting three seconds for stable world travel readiness.');return
-  end
   if call(E.presentPass,o,j,C.owner())==true then return end
   if j.phase=='reserved'then
    if call(E.actionsReleased,o)~=true then status('Waiting for the previous automation request to settle.');return end
@@ -23496,10 +23286,6 @@ return function(E)
    if o.mode~='overworld'then
     if o.runKnown==true and o.runId==j.origin.runId and o.native and(o.native.canLeave==true or o.native.canReturnLobby==true)then effect('leave',o,{runId=j.origin.runId,mode=j.origin.mode})
     else status('Waiting for native instance leave readiness.')end
-   elseif j.event.kind=='storm'and Policy.entryAllowed(o,j.event)==true and o.storm.event and o.area==o.storm.event.worldId then
-    if call(E.actionsReleased,o)==true and o.native.windowKnown==true and o.native.window==nil and o.native.inputSuppressed==false then
-     advance('event_arrived',{stormId=o.storm.event.id,stormWorld=o.storm.event.worldId})
-    else status('Waiting for native readiness in the current Storm world.')end
    elseif o.area~='champion_city'then
     if o.area then effect('city',o,{targetArea='champion_city'})else status('Current overworld is unconfirmed.')end
    elseif Policy.entryAllowed(o,j.event)then
@@ -23557,8 +23343,7 @@ return function(E)
     if j.resumeMode=='none'or call(E.workerRestored,j.resumeMode,o)==true then advance('origin_restored');return end
    else
     if call(E.modeRestored,j,o)==true then advance('origin_restored');return end
-    if o.mode~='overworld'then status('Waiting for Champion City before restarting the prior mode.');return end
-    if o.area~='champion_city'then if o.area then effect('city',o,{targetArea='champion_city'})else status('Waiting for Champion City before restarting the prior mode.')end;return end
+    if o.mode~='overworld'or o.area~='champion_city'then status('Waiting for Champion City before restarting the prior mode.');return end
     if call(E.prepareResume,o,j)~=true then status('Waiting for the prior native run receipt to retire.');return end
    end
    effect('resume_mode',o,{mode=j.resumeMode});return
@@ -23722,16 +23507,6 @@ end
  local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
  local function text(v)return type(v)=='string'and #v>0 and #v<=256 end
  local function alive()return Runtime.alive and Runtime.ready==true and isCurrentHubSessionAlive()and game.GameId==10778033190 end
- F._blockComps={'DamageImmune','Invulnerable','GodMode','Unhurtable','Sealed','Undying','TimeStopped','Shielded','CounterStance','GuardLocked'}
- F._saveDrain=function(modeArg,owner)
-  local deadline=os.clock()+2
-  while owner()and os.clock()<deadline do
-   if Hub.savePersistentTogglesState(modeArg)==true then return true end
-   if not Hub.savingPreferences then return false end
-   task.wait(0.05)
-  end
-  return false
- end
  local function path(name)local root=ReplicatedStorage;for part in name:gmatch('[^.]+')do root=root and root:FindFirstChild(part)end;return root end
  local cache={};local loaded={};local nextLoaded=0
  local function module(name)
@@ -23760,12 +23535,12 @@ end
   local m,gs,c=getCurrentGamemodeId(),ReplicatedStorage:FindFirstChild('GamemodeState'),getCharacter()
   if m~=mode or gs~=state or c~=character then
    if m~=mode or gs~=state then retire(snapshot and snapshot.runId);snapshot=nil end
-   mode,state,character=m,gs,c;epoch+=1;F._targetObsCache=nil
+   mode,state,character=m,gs,c;epoch+=1
   end
  end
  local function accept(raw)
   sync()
-  if not(Runtime.alive and isCurrentHubSessionAlive()and game.GameId==10778033190)or mode=='overworld'or type(raw)~='table'or not state or raw.gamemodeId~=mode
+  if not alive()or mode=='overworld'or type(raw)~='table'or not state or raw.gamemodeId~=mode
    or raw.activityId~=state:GetAttribute('ActivityId')or not text(raw.runId)or retired[raw.runId]
    or not text(raw.activityId)or not finite(raw.startedAtServerTime)or raw.startedAtServerTime<=0
    or(raw.status~='ongoing'and raw.status~='victory'and raw.status~='defeat')then return end
@@ -23790,8 +23565,6 @@ end
    and hasEcsReady()and c~=nil and r~=nil and r:IsDescendantOf(c)and isFiniteVector3(position)
   local d=Hub.Dungeon
   if not snapshot and d and d.snapshotState==state and d.snapshotWorld==(Hub.worldCacheEpoch or 0)then accept(d.snapshot)end
-  local def=Hub.Defense
-  if not snapshot and mode=='defense'and def and def.state==state and def.world==(Hub.worldCacheEpoch or 0)and type(def.snapshot)=='table'then accept(def.snapshot)end
   return{ready=ready,mode=mode,rawArea=LocalPlayer:GetAttribute('OverworldWorldId'),character=c,root=r,epoch=epoch,userId=LocalPlayer.UserId,
    position=isFiniteVector3(position)and{x=position.X,y=position.Y,z=position.Z}or nil,
    runKnown=snapshot~=nil and snapshot.state==state,runId=snapshot and snapshot.runId,activityId=snapshot and snapshot.activityId,
@@ -23801,54 +23574,15 @@ end
   module=module,moduleCurrent=moduleCurrent,components=Components,ecs=ecsWorld,isPosition=isFiniteVector3,
   eligible=function(ent)
    if not Components or not ecsWorld then return nil,false end
-   local ok,blocked,valid=pcall(function()
-    for _,key in ipairs(F._blockComps)do
-     local comp=Components[key]
-     if comp==nil then return nil,false end
-     local has=ecsWorld:has(ent,comp)
-     if type(has)~='boolean'then return nil,false end
-     if has then return true,true end
-    end
-    return false,true
-   end)
-   if not ok or valid~=true then return nil,false end
-   return not blocked,true
+   for _,key in ipairs({'DamageImmune','Invulnerable','GodMode','Unhurtable','Sealed','Undying','TimeStopped','Shielded','CounterStance','GuardLocked'})do
+    if Components[key]==nil then return nil,false end
+    local ok,has=pcall(ecsWorld.has,ecsWorld,ent,Components[key]);if not ok or type(has)~='boolean'then return nil,false end
+    if has then return false,true end
+   end
+   return true,true
   end}
  observer=newObserver(observerPorts)
  local function observe(targets)observerPorts.components,observerPorts.ecs=Components,ecsWorld;return observer.observe(targets)end
- F._observeTargets=function()
-  local now=os.clock();local c=F._targetObsCache
-  if c and now-c.at<0.05 and c.epoch==epoch and c.mode==mode and c.character==getCharacter()and c.root==getCharacterRoot()
-   and c.rawArea==LocalPlayer:GetAttribute('OverworldWorldId')then return c.value end
-  local value=observe(true)
-  F._targetObsCache={at=now,epoch=epoch,mode=mode,character=value.character,root=value.root,rawArea=value.rawArea,value=value}
-  return value
- end
- local newWorldSettle=(function()
--- Readiness is observed, never forced. Initial already-idle context has no prior trip to await.
-return function(clock,seconds)
- local S={};local seen=false;local prior;local since;local last
- local function finite(v)return type(v)=='number'and v==v and v>-math.huge and v<math.huge end
- function S.ready(o)
-  local now=clock();local n=type(o)=='table'and o.native
-  local clear=finite(now)and o and o.ready==true and o.mode=='overworld'and type(o.area)=='string'and o.area~=''
-   and o.character~=nil and o.root~=nil and n and n.departureActive==false and n.travelBusy==false
-   and n.inputSuppressed==false and n.windowKnown==true and n.window==nil
-  local changed=not prior or not o or prior.mode~=o.mode or prior.area~=o.area or prior.character~=o.character
-   or prior.root~=o.root or prior.epoch~=o.epoch
-  if not clear then since=nil
-  elseif not seen then since=now-seconds
-  elseif changed or since==nil or last and now<last then since=now end
-  seen=true;last=finite(now)and now or nil
-  prior=o and{mode=o.mode,area=o.area,character=o.character,root=o.root,epoch=o.epoch}or nil
-  return clear and since~=nil and now-since>=seconds or false
- end
- return S
-end
-
- end)()
- local worldSettle=newWorldSettle(os.clock,3)
- function F.worldTripReady(o)return worldSettle.ready(o or observe(false))end
  local collection=game:GetService('CollectionService');local rewards={};local rewardOrder={}
  function F.rewardEvent(_,metadata)
   if not alive()or type(metadata)~='table'or metadata.theme~='HubBoss'then return end
@@ -23908,37 +23642,23 @@ end
   return type(v)..#s..':'..s
  end
  local function settings()
-  if Hub.isInitializingPreferences or Hub.applyingPreferences or Hub.restoringAutomaticSettings or next(Hub.pendingSettingsActivations or{})then F._settingsCache=nil;return nil end
-  local b=controller and controller.body();local j=b and b.journal
+  if Hub.isInitializingPreferences or Hub.applyingPreferences or Hub.restoringAutomaticSettings or next(Hub.pendingSettingsActivations or{})then return nil end
+  local all=Hub.captureRegisteredSettings();local b=controller and controller.body();local j=b and b.journal
   local m=j and j~=false and j.phase~='done'and j.phase~='cancelled'and j.resumeMode or savedMode()or'none'
-  local rev=Hub.autoSettingsRevision or 0
-  local raidRev=Hub.raidTierState and Hub.raidTierState.selectionRevision or 0
-  local hasPending=next(Hub.pendingSettingsControls or{})~=nil
-  local mask=''
-  for _,modeName in ipairs({'dungeon','defense','tower','raid','boss','farm'})do
-   local on=enabled(UI[modeControls[modeName]])
-   if type(on)~='boolean'then F._settingsCache=nil;return nil end
-   mask..=(on and'1'or'0')
-  end
-  local sc=F._settingsCache
-  if not hasPending and sc and sc.rev==rev and sc.raidRev==raidRev and sc.mode==m and sc.mask==mask and sc.prefRev==prefRevision then return sc.result end
-  local all=Hub.captureRegisteredSettings()
   local selected={mode=m,automation={}}
-  for modeName,control in pairs(modeControls)do selected.automation[modeName]=enabled(UI[control])end
+  for modeName,control in pairs(modeControls)do local on=enabled(UI[control]);if type(on)~='boolean'then return nil end;selected.automation[modeName]=on end
   local prefixes={raid='Raid',defense='Defense',tower='Tower',boss='Boss',dungeon='Dungeon'}
   local farmIds={SelectedEnemies=true,FarmPreferredEnemy=true,FarmAttackEverything=true}
   for id,row in pairs(all)do
    local prefix=prefixes[m]
    local bound=m=='farm'and farmIds[id]or prefix and id:sub(1,#prefix)==prefix and not id:find('Priority',1,true)and not id:find('Boon',1,true)
    if bound then
-    if Hub.pendingSettingsControls[id]then F._settingsCache=nil;return nil end;selected[id]=row
+    if Hub.pendingSettingsControls[id]then return nil end;selected[id]=row
    end
   end
-  local key=canonical(selected);if #key>16384 then F._settingsCache=nil;return nil end
+  local key=canonical(selected);if #key>16384 then return nil end
   if key~=prefKey then prefKey=key;prefRevision+=1 end
-  local result={key=key,revision=prefRevision,mode=m}
-  if not hasPending then F._settingsCache={rev=rev,raidRev=raidRev,mode=m,mask=mask,prefRev=prefRevision,result=result}else F._settingsCache=nil end
-  return result
+  return{key=key,revision=prefRevision,mode=m}
  end
  local function switches()return{yeti=enabled(UI.AutoKingYetiToggle),storm=enabled(UI.AutoCandyStormToggle)}end
  local function origin(o)
@@ -23952,9 +23672,8 @@ end
    end
    return{mode='overworld',world=o.area,position=o.position}
   end
-  local originMode=o.mode=='stage'and'boss'or o.mode
-  if modeControls[originMode]and o.runKnown==true and text(o.runId)and text(o.activityId)and savedMode()==originMode then
-   return{mode=originMode,runId=o.runId,activityId=o.activityId}
+  if modeControls[o.mode]and o.runKnown==true and text(o.runId)and text(o.activityId)and savedMode()==o.mode then
+   return{mode=o.mode,runId=o.runId,activityId=o.activityId}
   end
  end
  local function actionsReleased(o)
@@ -24018,7 +23737,7 @@ end
    local d=Hub.Dungeon;if not d then return false end
    local kind,raw=d.ports.load();if kind~='ok'then return false end
    local old=d.journalPolicy.validate(raw,LocalPlayer.UserId)
-   if not old or old.runId~=j.origin.runId or(old.phase~='admitted'and old.phase~='terminal'and old.phase~='rejecting'and old.phase~='rejected'and old.phase~='retrying')then return false end
+   if not old or old.runId~=j.origin.runId or(old.phase~='admitted'and old.phase~='terminal')then return false end
    d.resetCycle()
   elseif j.origin.mode=='defense'then
    local d=Hub.Defense;if d and d.runId and d.runId~=j.origin.runId then return false end
@@ -24078,10 +23797,9 @@ end
  end
  native=newNative({gameId=game.GameId,userId=LocalPlayer.UserId,observe=function()return observe(false)end,module=module,moduleCurrent=moduleCurrent,
   prepare=function(e,owner)
-   if e.kind~='leave'and not F.worldTripReady()then return false end
    if not owner()or type(Hub.savePersistentTogglesState)~='function'then return false end
    local b=ownedBody();local m=b and b.journal and b.journal.resumeMode
-   if F._saveDrain(m~='none'and m or nil,owner)~=true or not owner()then return false end
+   if Hub.savePersistentTogglesState(m~='none'and m or nil)~=true or not owner()then return false end
    local boot=Hub.sessionRecovery
    return boot and type(boot.armContinuation)=='function'and boot:armContinuation()==true and owner()
   end,
@@ -24259,11 +23977,7 @@ return function(E)
   end
   local s=session;local own=owner(s)
   if not own()then return true end
-  if o.clear~=true then
-   E.pause(own);E.rewardClear(own)
-   if o.worldSettling then status(s,'Waiting three seconds for stable world travel readiness.')end
-   return true
-  end
+  if o.clear~=true then E.pause(own);E.rewardClear(own);return true end
   if s.phase=='travel'then
    if E.native.receipt(s.effect,o.nativeObservation or o)==true and s.job and s.job.inFlight~=true then
     s.world=s.effect.targetArea;s.effect=nil;s.job=nil;s.phase=s.returning and'home'or'fight';s.since=o.now
@@ -24307,8 +24021,7 @@ return function(E)
     return true
    end
    status(s,'Approaching announced presents; waiting for a current-world gift.')
-   local message=E.approach(s.world,own)
-   if type(message)=='string'then status(s,message)end
+   E.approach(s.world,own)
   end
   return true
  end
@@ -24339,171 +24052,43 @@ end
    current=alive()and enabled(UI.AutoFarmPresentsToggle)==true and(channel=='event'and eventCurrent==true
     or channel~='event'and CombatState.activeMode=='farm'and CombatState.generation==generation and enabled(UI.AutoFarmToggle)==true and savedMode()=='farm'),
    key=pref and(pref.key..(scope and':event:'..scope.intentId or'')),event=channel=='event'and eventCurrent~=true or channel~='event'and F.blocking(),
-   forceReturn=forceReturn,gifts=gifts,giftSources=sources,nativeObservation=o,worldSettling=not F.worldTripReady(o),
+   forceReturn=forceReturn,gifts=gifts,giftSources=sources,nativeObservation=o,
    clear=o.native and o.native.departureActive==false and o.native.travelBusy==false and o.native.inputSuppressed==false
     and o.native.windowKnown==true and o.native.window==nil and next(Hub.pendingActions or{})==nil
-    and not Hub.bossFarmExcursion and not Hub.raidDowntimeJob and not Hub.raidJoinTransaction and stormKnown==true and F.worldTripReady(o)}
+    and not Hub.bossFarmExcursion and not Hub.raidDowntimeJob and not Hub.raidJoinTransaction and stormKnown==true}
  end
  local presentNative=newNative({gameId=game.GameId,userId=LocalPlayer.UserId,observe=function()return observe(false)end,
   module=module,moduleCurrent=moduleCurrent,remote=rawRemote,remoteCurrent=function(n,r)return rawRemote(n)==r end,
   spawn=Runtime.nativeTask.spawn,prepare=function(_,owner)
-   if not F.worldTripReady()then return false end
-   if not owner()or type(Hub.savePersistentTogglesState)~='function'or F._saveDrain(presentEventScope and savedMode()or'farm',owner)~=true or not owner()then return false end
+   if not owner()or type(Hub.savePersistentTogglesState)~='function'or Hub.savePersistentTogglesState(presentEventScope and savedMode()or'farm')~=true or not owner()then return false end
    local boot=Hub.sessionRecovery
    return boot and type(boot.armContinuation)=='function'and boot:armContinuation()==true and owner()
   end})
- local newGiftSearch=(function()
--- Location hints cause bounded exploration, never an attack or collection acknowledgement.
-return function(E)
- local S={};local cache,order={},{};local plan
- local function finite(v)return type(v)=='number'and v==v and v>-math.huge and v<math.huge and math.abs(v)<=1e7 end
- local function point(p)return type(p)=='table'and finite(p.x)and finite(p.y)and finite(p.z)end
- local function copy(p)return{x=p.x,y=p.y,z=p.z}end
- local function distance(a,b)return(a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2 end
- local function key(p)return string.format('%.0f:%.0f:%.0f',p.x/8,p.y/8,p.z/8)end
- local function memory(world,mapId,source)
-  local m=cache[world]
-  if not m then order[#order+1]=world end
-  if not m or m.mapId~=mapId or m.source~=source then m={mapId=mapId,source=source,points={}};cache[world]=m end
-  while #order>16 do cache[table.remove(order,1)]=nil end
-  return m
- end
- function S.remember(world,mapId,source,p)
-  if type(world)~='string'or type(mapId)~='string'or not point(p)then return end
-  local m=memory(world,mapId,source)
-  for _,old in ipairs(m.points)do if distance(old,p)<64 then return end end
-  m.points[#m.points+1]=copy(p);if #m.points>8 then table.remove(m.points,1)end
- end
- local function same(a,b)return a and b and a.world==b.world and a.mapId==b.mapId and a.source==b.source
-  and a.character==b.character and a.root==b.root and a.epoch==b.epoch end
- function S.tick(world,drop,owner)
-  local c=E.context();local now=E.clock()
-  if type(owner)~='function'or not owner()or not c or c.world~=world or type(c.mapId)~='string'or not point(c.position)then return'Present location is not replicated yet.'end
-  local captured={world=c.world,mapId=c.mapId,source=c.source,character=c.character,root=c.root,epoch=c.epoch}
-  if not plan or plan.drop~=drop or not same(plan.context,c)then plan={drop=drop,context=captured,visits={},areas=0,nextAt=0}end
-  if now<plan.nextAt then return'Searching for an eligible present; waiting between observed locations.'end
-  local rows,areas=E.scan(c);rows=type(rows)=='table'and rows or{};areas=type(areas)=='table'and areas or{}
-  local candidates={}
-  for _,h in ipairs(rows)do
-   if point(h.point)then S.remember(world,c.mapId,c.source,h.point);candidates[#candidates+1]=h end
-  end
-  for _,p in ipairs(memory(world,c.mapId,c.source).points)do candidates[#candidates+1]={point=p,source='remembered gift location',priority=3,cached=true}end
-  if plan.areas<12 then for _,h in ipairs(areas)do if point(h.point)and distance(h.point,c.position)>=4096 then local a=table.clone(h);a.priority=4;candidates[#candidates+1]=a end end end
-  local best,rank,score
-  for _,h in ipairs(candidates)do
-   local k=key(h.point);local r=h.priority or 1;local limit=r==4 and 1 or 2
-   if(plan.visits[k]or 0)>=limit then continue end
-   local d=distance(h.point,c.position);local metric=r==4 and-d or d
-   if not best or r<rank or r==rank and metric<score then best,rank,score=h,r,metric end
-  end
-  if not best then return'Present location is not replicated; no further observed search points are available for this drop.'end
-  plan.nextAt=now+3;local k=key(best.point);plan.visits[k]=(plan.visits[k]or 0)+1
-  if rank==4 then plan.areas+=1 end
-  local function current()return owner()and same(captured,E.context())and E.current(best,c)==true end
-  if not current()then return'Present search observation changed; waiting for a fresh location.'end
-  E.move(copy(best.point),current,best)
-  return rank==4 and('Searching observed map areas for an unloaded present ('..plan.areas..'/12).')or'Approaching an observed present location; attacks wait for native eligibility.'
- end
- return S
-end
-
- end)()
- local mapBindings={}
- local function giftSearchContext()
-  local o=observe(false);local n=o.native
-  if not o.ready or o.mode~='overworld'or not text(o.area)or not o.position or not n or n.travelBusy~=false
-   or n.departureActive~=false or n.inputSuppressed~=false or n.windowKnown~=true or n.window~=nil then return nil end
-  local cfg,source=module('Config.OverworldMode')
-  local ok,row=pcall(function()return cfg and(cfg.getWorld(o.area)or type(cfg.getArea)=='function'and cfg.getArea(o.area))end)
-  if not ok or not row or not text(row.mapId)then return nil end
-  local maps=workspace:FindFirstChild('Maps');local map=maps and maps:FindFirstChild(row.mapId)
-  local binding=mapBindings[o.area]
-  if map and(not binding or binding.module~=source or binding.mapId~=row.mapId or binding.object~=map)then
-   binding={module=source,mapId=row.mapId,object=map};mapBindings[o.area]=binding
-  end
-  return{world=o.area,mapId=row.mapId,map=map,source=binding and binding.module==source and binding.mapId==row.mapId and binding or source,
-   character=o.character,root=o.root,epoch=o.epoch,position=o.position}
- end
- local function location(object)
-  local ok,p=pcall(function()if object:IsA('BasePart')then return object.Position elseif object:IsA('Model')then return object:GetPivot().Position end end)
-  if ok and isFiniteVector3(p)then return{x=p.X,y=p.Y,z=p.Z}end
- end
- local function ecsGift(ent,world)
-  local C,ecs=Components,ecsWorld
-  if not C or not ecs or not C.Team or not C.DisplayName or not C.OverworldBoss or not C.CurrentHealth or not C.Position or not C.Dying or not C.KnockedOut then return nil end
-  local ok,p=pcall(function()
-   local team=ecs:get(ent,C.Team);local boss=ecs:get(ent,C.OverworldBoss);local hp=ecs:get(ent,C.CurrentHealth)
-   if type(team)~='string'or(team:lower()~='enemy'and team:lower()~='hostile'and team:lower()~='monster')
-    or ecs:get(ent,C.DisplayName)~=CHRISTMAS_GIFT_NAME or type(boss)~='table'or boss.worldId~=world
-    or not finite(hp)or hp<=0 or ecs:has(ent,C.Dying)~=false or ecs:has(ent,C.KnockedOut)~=false then return nil end
-   local pos=ecs:get(ent,C.Position);if isFiniteVector3(pos)then return{x=pos.X,y=pos.Y,z=pos.Z}end
-  end)
-  return ok and p or nil
- end
- local function searchScan(c)
-  local hints,areas={},{}
-  if Components and Components.Team and ecsWorld then
-   pcall(function()local count=0;for ent in ecsWorld:query(Components.Team)do
-    count+=1;if count>4096 then break end
-    local p=ecsGift(ent,c.world)
-    if p then hints[#hints+1]={point=p,kind='ecs',entity=ent,source='far replicated gift',priority=1}end
-   end end)
-  end
-  if not c.map then return hints,areas end
-  local ok,tagged=pcall(collection.GetTagged,collection,'OverworldCampMarker')
-  if ok and type(tagged)=='table'and #tagged<=1024 then
-   for _,object in ipairs(tagged)do
-    if object:IsDescendantOf(c.map)then
-     local p=location(object);local id=object:GetAttribute('CampId')
-     if p and id=='christmas-gift'then hints[#hints+1]={point=p,kind='marker',object=object,source='observed gift camp',priority=2}
-     elseif p and type(id)=='string'and #areas<64 then areas[#areas+1]={point=p,kind='landmark',object=object,source='observed camp area'}end
-    end
-   end
-  end
-  local waypoints=c.map:FindFirstChild('Waypoints');local stack=waypoints and{waypoints}or{};local count=0
-  while #stack>0 and count<128 and #areas<64 do
-   local object=table.remove(stack);count+=1
-   local name=object.Name:lower();local safe=not(name:find('gate',1,true)or name:find('portal',1,true)or name:find('rift',1,true)or name:find('dungeon',1,true))
-   if safe then
-    local p=object:IsA('BasePart')and location(object)
-    if p then areas[#areas+1]={point=p,kind='landmark',object=object,source='observed map waypoint',streamOnly=true}end
-    for _,child in ipairs(object:GetChildren())do if #stack<128 then stack[#stack+1]=child end end
-   end
-  end
-  return hints,areas
- end
- local giftSearch=newGiftSearch({clock=os.clock,context=giftSearchContext,scan=searchScan,
-  current=function(h,c)
-   if h.cached then return true end
-   if h.kind=='ecs'then local p=ecsGift(h.entity,c.world);return p and(p.x-h.point.x)^2+(p.y-h.point.y)^2+(p.z-h.point.z)^2<=1024 or false end
-   local object=h.object
-   if not object or not c.map or not object:IsDescendantOf(c.map)or h.kind=='marker'and object:GetAttribute('CampId')~='christmas-gift'then return false end
-   local p=location(object);return p and(p.x-h.point.x)^2+(p.y-h.point.y)^2+(p.z-h.point.z)^2<=64 or false
-  end,
-  move=function(p,owner,h)
-   local destination=Vector3.new(p.x,p.y+4,p.z)
-   if h.streamOnly then return Hub.awaitMovementStream and Hub.awaitMovementStream(destination,2,owner,'present search')or false end
-   local root=getCharacterRoot()
-   if root and isFiniteVector3(root.Position)and(root.Position.X-p.x)^2+(root.Position.Y-p.y)^2+(root.Position.Z-p.z)^2<=3600
-    and workspace.StreamingEnabled and Hub.awaitMovementStream then
-    if not Hub.awaitMovementStream(destination,2,owner,'present search')then return false end
-   end
-   return teleportCharacterTo(destination,nil,owner,true)
-  end})
- local function rememberVisibleGift(gift)
-  local c=giftSearchContext()
-  if c and gift~=nil and isEcsEnemyAliveInCurrentWorld(gift)and getEcsEnemyName(gift)==CHRISTMAS_GIFT_NAME then
-   local p=getEcsEnemyPosition(gift)
-   if isFiniteVector3(p)then giftSearch.remember(c.world,c.mapId,c.source,{x=p.X,y=p.Y,z=p.Z})end
-  end
- end
+ local nextPresentApproach=0
  local function approachPresent(world,owner)
-  local g=giftObserver.read()
-  if g.known~=true or g.drop==nil or g.worlds[world]~=true or not owner()then return'Waiting for confirmed present spawn progress.'end
-  local function currentSearch()return owner()and Hub.Presents and Hub.Presents.targetAllowed(true)end
-  return giftSearch.tick(world,g.drop,currentSearch)
+  if os.clock()<nextPresentApproach or not owner()then return end
+  nextPresentApproach=os.clock()+2
+  local cfg=module('Config.OverworldMode');local ok,row=pcall(function()return cfg and cfg.getWorld(world)end)
+  local maps=workspace:FindFirstChild('Maps');local map=ok and row and text(row.mapId)and maps and maps:FindFirstChild(row.mapId)
+  if not map then return end
+  local tagged=collection:GetTagged('OverworldCampMarker');if #tagged>1024 then return end
+  for _,marker in ipairs(tagged)do
+   local function current()
+    return owner()and workspace:FindFirstChild('Maps')==maps and maps:FindFirstChild(row.mapId)==map
+     and marker:IsDescendantOf(map)and marker.Name=='christmas-gift (spawned)'
+     and marker:GetAttribute('CampId')=='christmas-gift'and marker:GetAttribute('CampStanding')==true
+   end
+   if current()then
+    local point
+    if marker:IsA('BasePart')then point=marker.Position elseif marker:IsA('Model')then point=marker:GetPivot().Position end
+    local root=getCharacterRoot()
+    if isFiniteVector3(point)and root and isFiniteVector3(root.Position)and(root.Position-point).Magnitude>8 and current()then
+     teleportCharacterTo(point+Vector3.new(0,4,0),nil,current,true)
+    end
+    return
+   end
+  end
  end
-
  Hub.Presents=newPresent({observe=presentSnapshot,native=presentNative,
   home=function(generation,o,channel)
    if channel=='event'then return presentEventScope and presentEventScope.home end
@@ -24522,7 +24107,7 @@ end
    return o.ready==true and o.native.windowKnown==true and o.native.window==nil and o.native.inputSuppressed==false
     and o.native.departureActive==false and o.native.travelBusy==false
   end,
-  hasGift=function()local gift=presentTarget();if gift~=nil then rememberVisibleGift(gift)end;return gift~=nil end,
+  hasGift=function()return presentTarget()~=nil end,
   approach=approachPresent,moveHome=function(h,owner)
    if Hub.releaseFarmFightPosition then Hub.releaseFarmFightPosition()end
    return teleportCharacterTo(Vector3.new(h.position.x,h.position.y,h.position.z),nil,owner,true)
@@ -24613,23 +24198,22 @@ end
    return o.ready==true and o.native.departureActive==false and o.native.travelBusy==false and o.native.inputSuppressed==false
     and Hub.bossWatchLease==nil and Hub.bossFarmExcursion==nil and Hub.raidDowntimeJob==nil
   end,closeBossPass=stopBossPass,
-  worldTravelReady=function(o)return F.worldTripReady(o)end,
   presentPass=function(o,j,owner)return F.presentPass(o,j,owner)end,
   presentPending=function()return Hub.Presents and Hub.Presents.pendingNative()end,cancelPresents=function()F.stopPresentPass()end,
   prepareResume=prepareResume,workerRestored=function(m)return savedMode()==m and CombatState.activeMode==m and CombatState.worker and coroutine.status(CombatState.worker)~='dead'end,
-  modeRestored=function(j,o)return(o.mode==j.origin.mode or(j.origin.mode=='boss'and o.mode=='stage'))and o.runKnown==true and o.runId~=j.origin.runId and o.activityId==j.origin.activityId and o.resultStatus=='ongoing'end,
+  modeRestored=function(j,o)return o.mode==j.origin.mode and o.runKnown==true and o.runId~=j.origin.runId and o.activityId==j.origin.activityId and o.resultStatus=='ongoing'end,
   status=function(message)setParagraphText(UI.eventStatusParagraph,message)end})
  F.controller=controller;F.policy=Policy
  function F.targetAllowed(ent)
   if F.presentsActive()then return F.presentAllowed(ent)end
   if not controller.fighting()then return false end
-  local b=ownedBody();local result=Policy.targets(F._observeTargets(),b.journal.event,enabled(UI.YetiMobsFirstToggle)==true)
+  local b=ownedBody();local result=Policy.targets(observe(true),b.journal.event,enabled(UI.YetiMobsFirstToggle)==true)
   return result.known==true and result.ids[ent]==true and controller.owner()()==true
  end
  function F.pick(skipImmune,skipShielded,pack)
   if F.presentsActive()then return F.presentPick(skipImmune,skipShielded,pack)end
   if not controller.fighting()then return nil end
-  local owner=controller.owner();local b=ownedBody();local o=F._observeTargets()
+  local owner=controller.owner();local b=ownedBody();local o=observe(true)
   local result=Policy.targets(o,b.journal.event,enabled(UI.YetiMobsFirstToggle)==true)
   if result.known~=true or not owner()then return nil end
   local target=findNextEnemy(nil,{'Nearest'},skipImmune,skipShielded,pack,nil,function(ent)return owner()and result.ids[ent]==true end)
@@ -24647,7 +24231,7 @@ end
  function F.prepareFight()
   if F.presentsActive()then return F.presentPrepareFight()end
   if not F.fightOwner()()then return false end
-  local b=ownedBody();local owner=controller.owner();local o=F._observeTargets()
+  local b=ownedBody();local owner=controller.owner();local o=observe(true)
   local targets=Policy.targets(o,b.journal.event,enabled(UI.YetiMobsFirstToggle)==true)
   if targets.known~=true then pause(owner);return false end
   local a=targets.approach
@@ -24678,13 +24262,8 @@ end
  end
  function F.tick()
   if not alive()then return end
-  local bBefore=ownedBody();local sw=switches()
-  local idleOff=not controller.blocking()and sw.yeti~=true and sw.storm~=true
-  if idleOff and os.clock()<(F.nextIdleTickAt or 0)then return end
-  if idleOff then F.nextIdleTickAt=os.clock()+1.0 else F.nextIdleTickAt=nil end
-  local needTargets=bBefore~=nil and bBefore.journal~=false and bBefore.journal.phase=='event'
   observerPorts.components,observerPorts.ecs=Components,ecsWorld
-  local o=observe(needTargets);F.worldTripReady(o);controller.tick(o)
+  local o=observe(true);controller.tick(o)
   if F.bossActive then F.run(controller.owner(),Hub.tickIndependentBossVisits)end
   local b=ownedBody()
   if b and b.journal~=false and type(b.effect)=='table'and controller.owner(b.effect.id)()then
@@ -24965,7 +24544,7 @@ startCombatLoop = function(mode)
 
     local statusParagraph = ({ farm = UI.farmStatusParagraph, boss = UI.bossStatusParagraph,
         raid = UI.raidStatusParagraph, tower = UI.towerStatusParagraph, defense = UI.defenseStatusParagraph, dungeon = UI.dungeonStatusParagraph, event = UI.eventStatusParagraph })[mode]
-    if mode ~= "event" then setParagraphText(statusParagraph, L("Iniciando combate...", "Starting combat...")) end
+    setParagraphText(statusParagraph, L("Iniciando combate...", "Starting combat..."))
 
     CombatState.lastTickAt = os.clock()
     local worker = task.spawn(function()
@@ -25634,8 +25213,6 @@ startCombatLoop = function(mode)
                     noTargetMsg = "Waiting for eligible enemies in the current Dungeon room..."
                 elseif mode == "defense" then
                     noTargetMsg = "Waiting for eligible Defense enemies..."
-                elseif mode == "event" then
-                    noTargetMsg = nil
                 elseif raidProgress.status == "no actionable target" then
                     noTargetMsg = L("Sem alvo acionável — estado da Raid ainda não confirmado.", "No actionable target — Raid progress remains unconfirmed.")
                 else
@@ -25644,7 +25221,7 @@ startCombatLoop = function(mode)
                 if not ownsCombatMovement() then break end
                 if mode == "defense" and Hub.decorateDefenseCombatStatus then noTargetMsg = Hub.decorateDefenseCombatStatus(noTargetMsg,myGen) end
                 if mode == "dungeon" and Hub.renderDungeonStatus then Hub.renderDungeonStatus(noTargetMsg)
-                elseif noTargetMsg then setParagraphText(statusParagraph, noTargetMsg) end
+                else setParagraphText(statusParagraph, noTargetMsg) end
             end
 
             if raidStalled and Hub.isCombatRunCurrent(mode, myGen) then
