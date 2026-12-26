@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Auto Presents fix3. Run the complete bundle.
+-- Cosmic Hub v7.8.16 Dungeon Boss Focus fix5. Run the complete bundle.
 -- BEGIN COSMIC PRESENTS FIX3 UPGRADE
 do
     if game.GameId ~= 10778033190 then return end
@@ -170,7 +170,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_presents_fix3_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_dungeon_focus_fix5_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -11283,7 +11283,7 @@ end
 Hub.settingsActivationReady = function(id)
     if id == "AutoDungeon" then
         return not Hub.pendingSettingsControls.DungeonRank and not Hub.pendingSettingsControls.DungeonPortalAccess
-            and not Hub.pendingSettingsControls.DungeonRepeat and not Hub.pendingSettingsControls.DungeonReturnOnEnd and not Hub.pendingSettingsControls.DungeonRedGateRepeat and Hub.tickDungeonFlow ~= nil
+            and not Hub.pendingSettingsControls.DungeonFocusBoss and not Hub.pendingSettingsControls.DungeonRepeat and not Hub.pendingSettingsControls.DungeonReturnOnEnd and not Hub.pendingSettingsControls.DungeonRedGateRepeat and Hub.tickDungeonFlow ~= nil
     end
     if id == "AutoDefense" then
         for _, key in ipairs({"DefenseTargetPriority","DefenseGemFirst","DefenseAutoNext","DefenseEarlyNext","DefenseAutoRetry","DefenseAutoPlace",
@@ -11338,6 +11338,9 @@ Hub.restoreAutomaticSettings = function(saved)
             if record and record.control.Value == true then record.control:SetValue(false) end
         end
         table.clear(Hub.pendingSettingsControls); table.clear(Hub.pendingSettingsActivations)
+        if saved.controls.AutoDungeon and saved.controls.DungeonFocusBoss == nil then
+            Hub.applyRegisteredSetting('DungeonFocusBoss', { kind = 'AddToggle', value = false })
+        end
         -- Keep the semantic tier, pending unlock intent, boon order and priorities.
         if Hub.applyScopedPreferences then Hub.applyScopedPreferences(saved, false) end
         -- Clear toggles before restoring exclusive groups (for example Merchant quantity).
@@ -12523,9 +12526,13 @@ do
   Title=T('Acesso ao Portal','Portal Access'),Values={'Public','Friends Only'},Multi=false,Default=1,
  })
  localizeChoices(UI.DungeonAccessDropdown,{EN={'Public','Friends Only'},PT={'Público','Apenas Amigos'}})
+ UI.DungeonFocusBossToggle=addHubControl(Tabs.Dungeon,'AddToggle','DungeonFocusBoss',{
+  Title=T('Priorizar Sala do Chefe','Focus Boss Room'),Default=false,
+  Description=T('Com a chave do chefe, prioriza a sala do chefe já descoberta. Continua explorando até encontrá-la.','With the boss key, prioritizes the discovered boss room. Continues exploring until it is found.'),
+ })
  UI.DungeonRepeatToggle=addHubControl(Tabs.Dungeon,'AddToggle','DungeonRepeat',{
   Title=T('Repetir Dungeon','Repeat Dungeon'),Default=false,
-  Description=T('Retry nativo após vitória completa. Mudar rank/acesso volta e abre outro portal.','Native Retry after a full-clear victory. Changed rank/access returns and opens another portal.'),
+  Description=T('Retry nativo após vitória confirmada. Mudar rank/acesso volta e abre outro portal.','Native Retry after a confirmed victory. Changed rank/access returns and opens another portal.'),
  })
  UI.DungeonReturnOnEndToggle=addHubControl(Tabs.Dungeon,'AddToggle','DungeonReturnOnEnd',{
   Title=T('Voltar ao Lobby ao Terminar','Return to Lobby on End'),Default=false,
@@ -12549,7 +12556,7 @@ do
  UI.DungeonRedGateRepeatToggle:OnChanged(function()exclusive(UI.DungeonRedGateRepeatToggle)end)
  UI.AutoDungeonToggle=addHubControl(Tabs.Dungeon,'AddToggle','AutoDungeon',{
   Title=T('Auto Dungeon','Auto Dungeon'),Default=false,
-  Description=T('Abre seu portal e limpa todas as salas e baús antes do chefe. Desligar e ligar inicia um novo ciclo e pode usar outra chave.','Opens your portal and clears every room and chest before the boss. OFF then ON starts a new cycle and can use another key.'),
+  Description=T('Abre seu portal e explora salas e baús. Priorizar Sala do Chefe permite ir ao chefe com a chave. Desligar e ligar inicia um novo ciclo e pode usar outra chave.','Opens your portal and explores rooms and chests. Focus Boss Room allows boss entry once the key is owned. OFF then ON starts a new cycle and can use another key.'),
  })
 end
 -- END AUTO DUNGEON UI
@@ -21168,7 +21175,7 @@ local J={}
 local ranks={E=true,D=true,C=true,B=true,A=true,S=true}
 local phases={new=1,selecting=2,selected=3,starting=4,admitted=5,terminal=6,retrying=7,returning=7,returned=8,exiting=7,exited=8,rejecting=6,rejected=7}
 local fields={version=true,gameId=true,userId=true,id=true,rank=true,access=true,phase=true,
- selectionSent=true,startSent=true,retrySent=true,returnSent=true,exitSent=true,fullClear=true,
+ selectionSent=true,startSent=true,retrySent=true,returnSent=true,exitSent=true,fullClear=true,bossFocused=true,
  lobbyId=true,portalId=true,runId=true,activityId=true,startedAt=true,outcome=true,redGateConfirmed=true,rejectSent=true,rejectRooms=true,
  redGateReentry=true,priorPortalId=true,priorLobbyId=true,redGateReturn=true,entryPlaceId=true,entryJobId=true}
 local function finite(n)return type(n)=='number'and n==n and n>-math.huge and n<math.huge end
@@ -21183,6 +21190,7 @@ function J.validate(r,userId)
  if r.version~=1 or r.gameId~=10778033190 or r.userId~=userId or not text(r.id)
   or not ranks[r.rank]or(r.access~='public'and r.access~='friends')or not phases[r.phase]then return nil end
  for _,k in ipairs({'selectionSent','startSent','retrySent','returnSent','fullClear'})do if type(r[k])~='boolean'then return nil end end
+ if r.bossFocused~=nil and type(r.bossFocused)~='boolean'then return nil end
  if r.exitSent~=nil and type(r.exitSent)~='boolean'then return nil end -- absent in the supported previous v1 format
  if r.redGateConfirmed~=nil and type(r.redGateConfirmed)~='boolean'or r.rejectSent~=nil and type(r.rejectSent)~='boolean'then return nil end
  if r.redGateReentry~=nil and type(r.redGateReentry)~='boolean'then return nil end
@@ -21198,7 +21206,7 @@ function J.validate(r,userId)
  if phase>=5 then
   if not text(r.runId)or not text(r.activityId)or not finite(r.startedAt)or r.startedAt<=0
    or activityRank(r.activityId)~=r.rank then return nil end
- elseif r.runId~=nil or r.activityId~=nil or r.startedAt~=nil or r.fullClear then return nil end
+ elseif r.runId~=nil or r.activityId~=nil or r.startedAt~=nil or r.fullClear or r.bossFocused then return nil end
  local rejected=r.phase=='rejecting'or r.phase=='rejected'
  if rejected then
   local normal=r.rank=='A'and 25 or r.rank=='S'and 30 or nil
@@ -21211,7 +21219,7 @@ function J.validate(r,userId)
  if r.redGateConfirmed and(phase<5 or(r.rank~='A'and r.rank~='S'))then return nil end
  if r.retrySent and r.returnSent or r.exitSent and(r.retrySent or r.returnSent)then return nil end
  if r.retrySent or r.returnSent then
-  if r.outcome~='victory'or(not r.fullClear and not r.redGateReturn)or phase<7 then return nil end
+  if r.outcome~='victory'or(not r.fullClear and not r.bossFocused and not r.redGateReturn)or phase<7 then return nil end
  end
  if r.redGateReturn and(not r.returnSent or r.retrySent or(r.rank~='A'and r.rank~='S')or(r.phase~='returning'and r.phase~='returned'))then return nil end
  if r.phase=='retrying'and(not r.retrySent or r.returnSent)then return nil end
@@ -21225,7 +21233,7 @@ function J.new(id,rank,access,userId,context)
  if context~=nil and(type(context)~='table'or not finite(context.placeId)or context.placeId<=0
   or context.placeId%1~=0 or not text(context.jobId))then return nil end
  return J.validate({version=1,gameId=10778033190,userId=userId,id=id,rank=rank,access=access,phase='new',
-  selectionSent=false,startSent=false,retrySent=false,returnSent=false,fullClear=false,
+  selectionSent=false,startSent=false,retrySent=false,returnSent=false,fullClear=false,bossFocused=false,
   entryPlaceId=context and context.placeId,entryJobId=context and context.jobId},userId)
 end
 function J.change(record,updates)
@@ -21237,7 +21245,7 @@ function J.change(record,updates)
   if(k=='entryPlaceId'or k=='entryJobId')and r[k]~=nil and v~=r[k]then return nil end
   if(k=='runId'or k=='activityId'or k=='startedAt')and r[k]~=nil and v~=r[k]then return nil end
   if(k=='redGateReentry'or k=='priorPortalId'or k=='priorLobbyId'or k=='outcome')and r[k]~=nil and v~=r[k]then return nil end
-  if(k=='selectionSent'or k=='startSent'or k=='retrySent'or k=='returnSent'or k=='exitSent'or k=='fullClear'or k=='redGateConfirmed'or k=='rejectSent'or k=='redGateReturn')and r[k]==true and v~=true then return nil end
+  if(k=='selectionSent'or k=='startSent'or k=='retrySent'or k=='returnSent'or k=='exitSent'or k=='fullClear'or k=='bossFocused'or k=='redGateConfirmed'or k=='rejectSent'or k=='redGateReturn')and r[k]==true and v~=true then return nil end
   if k=='rejectRooms'and r[k]~=nil and v~=r[k]then return nil end
   r[k]=v
  end
@@ -21338,11 +21346,36 @@ function P.fullClear(f)
  end
  return receipts==f.chests and receipts==f.opened
 end
+function P.bossReady(f, focusBoss)
+    if type(f) ~= 'table' or type(f.rooms) ~= 'table' or type(f.byId) ~= 'table'
+        or not integer(f.totalRooms, 2, 256) or f.hasKey ~= true
+        or not integer(f.gate, 1, f.totalRooms) or not f.byId[f.gate] or f.byId[f.gate].kind ~= 'boss' then return false end
+    return P.fullClear(f) or focusBoss == true
+end
+
+local function bossRoute(f, current)
+    local boss = f.gate
+    local queue, seen, first = { current }, { [current] = true }, {}
+    for _, id in ipairs(queue) do
+        if id == boss then break end
+        for _, nextId in ipairs(f.byId[id].neighbors) do
+            if not seen[nextId] then
+                seen[nextId] = true
+                first[nextId] = first[id] or nextId
+                queue[#queue + 1] = nextId
+            end
+        end
+    end
+    if not seen[boss] then return { kind = 'wait', reason = 'The native boss route is unconfirmed.' } end
+    if first[boss] == boss then return { kind = 'boss', room = boss } end
+    return { kind = 'move', room = boss, step = first[boss] }
+end
+
 local function unfinished(r)
  return r.kind~='boss'and(not r.cleared or r.kind=='unknown'
   or((r.kind=='treasure'or r.kind=='red_gate')and r.chest~='open'))
 end
-function P.next(f,current)
+function P.next(f,current,focusBoss)
  local function wait(reason)return {kind='wait',reason=reason}end
  if type(f)~='table'or not f.byId or not integer(current,1,f.totalRooms)or not f.byId[current]then return wait('Current Dungeon room is unconfirmed.')end
  local r=f.byId[current]
@@ -21353,6 +21386,7 @@ function P.next(f,current)
  if f.bossActive then return wait('Boss activation observed; waiting for native boss-room admission.')end
  if r.kind=='unknown'then return wait('Waiting for the native room reveal.')end
  if fights[r.kind]and not r.cleared then return {kind='combat',room=current}end
+ if focusBoss==true and P.bossReady(f,true)then return bossRoute(f,current)end
  if r.kind=='treasure'or r.kind=='red_gate'then
   if r.chest=='closed'then return {kind='chest',room=current}end
   if r.chest~='open'then return wait('Waiting for the room chest acknowledgement.')end
@@ -21369,17 +21403,7 @@ function P.next(f,current)
  end
  if destination then return {kind='move',room=destination,step=first[destination]}end
  if not P.fullClear(f)then return wait('Finishing remaining rooms and chest acknowledgements before the boss.')end
- local boss=f.gate
- queue,seen,first={current},{[current]=true},{}
- for _,id in ipairs(queue)do
-  if id==boss then break end
-  for _,nextId in ipairs(f.byId[id].neighbors)do
-   if not seen[nextId]then seen[nextId]=true;first[nextId]=first[id]or nextId;queue[#queue+1]=nextId end
-  end
- end
- if not seen[boss]then return wait('The native boss route is unconfirmed.')end
- if first[boss]==boss then return {kind='boss',room=boss}end
- return {kind='move',room=boss,step=first[boss]}
+ return bossRoute(f,current)
 end
 function P.center(f,id)
  local r=type(f)=='table'and f.byId and f.byId[id]
@@ -21532,9 +21556,14 @@ return function(ports,P,J)
   if now-pending.started>=30 then pending.started,pending.attempts,pending.nextAt=now,0,now end
   if now<pending.nextAt then return wait('Waiting for the native Dungeon action acknowledgement.')end
   if pending.attempts>=3 or now-pending.started>=12 then return wait('Dungeon action remains unconfirmed; waiting for fresh native progress.')end
+  if a.kind=='boss'and o.focusBoss==true and not C.journal.fullClear and not C.journal.bossFocused then
+   if not P.bossReady(o.floor,true)or not commit(J.change(C.journal,{bossFocused=true}),o)then
+    return wait('Could not preserve the focused boss admission checkpoint.')
+   end
+  end
   pending.attempts+=1;pending.nextAt=now+2
   local label=a.kind=='chest'and'Opening Dungeon room chest; waiting for its native acknowledgement.'
-   or a.kind=='boss'and'Opening the native boss gate after the remaining rooms and chests.'
+   or a.kind=='boss'and'Opening the native Dungeon boss gate.'
    or('Moving to discovered Dungeon room '..tostring(a.step)..'.')
   ports.status(label,false)
   pending.sent=dispatch(a.kind,a,o)or pending.sent
@@ -21664,9 +21693,9 @@ return function(ports,P,J)
    ports.status('Dungeon victory confirmed; returning to Champion City for the next red-gate search portal.',false)
    return{kind='wait'}
   end
-  if not o.repeatRun or s.status~='victory'or not j.fullClear then
+  if not o.repeatRun or s.status~='victory'or(not j.fullClear and not j.bossFocused) then
    local label=s.status=='defeat'and'Dungeon defeat confirmed; stopped at results.'
-    or not j.fullClear and'Dungeon result confirmed; full clear was not confirmed. Stopped for review.'
+    or(not j.fullClear and not j.bossFocused) and'Dungeon result confirmed; full clear was not confirmed. Stopped for review.'
     or'Dungeon complete; stopped at results.'
    ports.stop(label);return {kind='wait',reason=label}
   end
@@ -21736,7 +21765,7 @@ return function(ports,P,J)
    if not commit(J.change(j,{fullClear=true}),o)then return wait('Could not preserve the full-clear boss admission checkpoint.')end
   end
   progress(o)
-  return action(P.next(o.floor,o.room),o)
+  return action(P.next(o.floor,o.room,o.focusBoss),o)
  end
  function C:tick()
   if self.busy then return {kind='wait'}end
@@ -21960,7 +21989,7 @@ function D.ports.load()
   return {access=ok and a or nil,highest=highKnown and highest or nil,keys=keyKnown and keys or nil}
  end
  function D.current(o)
-  if type(o)~='table'or not base()or D.epoch~=o.epoch or E.getCharacter()~=o.character or E.getRoot()~=o.root
+  if type(o)~='table'or o.focusBoss~=(enabled(U.DungeonFocusBossToggle)==true)or not base()or D.epoch~=o.epoch or E.getCharacter()~=o.character or E.getRoot()~=o.root
    or W:GetAttribute('GamemodeId')~=o.mode or RS:FindFirstChild('GamemodeState')~=o.state
    or player:GetAttribute('DungeonRoom')~=o.room then return false end
   if(H.worldCacheEpoch or 0)~=o.worldEpoch and not o.travel then return false end
@@ -22033,7 +22062,7 @@ function D.ports.load()
   local o={userId=player.UserId,ready=base()and character~=nil and root~=nil,mode=D.mode,epoch=D.epoch,
    worldEpoch=H.worldCacheEpoch or 0,world=E.worldId(),state=state,character=character,root=root,
    rank=U.DungeonRankDropdown and U.DungeonRankDropdown.Value,access=access(),entryContext=serverContext(),repeatRun=enabled(U.DungeonRepeatToggle),returnOnEnd=enabled(U.DungeonReturnOnEndToggle),redGateRepeat=enabled(U.DungeonRedGateRepeatToggle),
-   safeFarm=enabled(U.SafeFarmToggle),room=player:GetAttribute('DungeonRoom'),activityId=state and state:GetAttribute('ActivityId')}
+   focusBoss=enabled(U.DungeonFocusBossToggle)==true,safeFarm=enabled(U.SafeFarmToggle),room=player:GetAttribute('DungeonRoom'),activityId=state and state:GetAttribute('ActivityId')}
   o.floorRaw=state and state:GetAttribute('Dungeon')
   if type(o.floorRaw)=='string'and #o.floorRaw<=262144 then
    local ok,value=pcall(E.decode,o.floorRaw);if ok then o.floor=P.floor(value)end
@@ -22269,7 +22298,7 @@ function D.ports.load()
    elseif kind=='retry'or kind=='lobby'or kind=='exit'then
     local exiting=kind=='exit';local phase=exiting and'exiting'or kind=='retry'and'retrying'or'returning'
     if not j or j.phase~=phase or(exiting and not j.exitSent)
-     or(not exiting and(j.outcome~='victory'or not j.fullClear))then return false end
+     or(not exiting and(j.outcome~='victory'or(not j.fullClear and not j.bossFocused)))then return false end
     local fresh=D.ports.observe()
     if not owns()or not fresh.snapshot or fresh.snapshot.runId~=j.runId or fresh.snapshot.status~=j.outcome
      or fresh.resultReady~=true or(kind=='retry'and fresh.retryReady~=true)or(kind~='retry'and fresh.lobbyReady~=true)then return false end
@@ -22291,9 +22320,9 @@ function D.ports.load()
    elseif kind=='chest'then
     return E.openChest~=nil and E.openChest(o,payload.room,owns)==true
    elseif kind=='walkBoss'then
-    return P.fullClear(o.floor)and E.walkBoss~=nil and E.walkBoss(o,payload.room,owns)==true
+    return P.bossReady(o.floor,o.focusBoss)and E.walkBoss~=nil and E.walkBoss(o,payload.room,owns)==true
    elseif kind=='boss'then
-    return P.fullClear(o.floor)and E.openBoss~=nil and E.openBoss(o,payload.room,owns)==true
+    return P.bossReady(o.floor,o.focusBoss)and E.openBoss~=nil and E.openBoss(o,payload.room,owns)==true
    end
    return false
   end)
@@ -22313,7 +22342,7 @@ function D.ports.load()
    local red=P.redGate(active,floor)
    progress..=' | Total rooms: '..tostring(floor and floor.totalRooms or'unknown')..' | Red Gate: '..(red==true and'yes'or red==false and'no'or'unknown')
   end
-  local warning=floor and floor.bossActive and not(j and j.fullClear)and'\nRemaining rooms and chests were not confirmed before boss entry.'or''
+  local warning=floor and floor.bossActive and not(j and(j.fullClear or j.bossFocused))and'\nRemaining rooms and chests were not confirmed before boss entry.'or''
   return header..'\n'..progress..'\n'..message..warning
  end
  D.ports.status=function(message,intentional)
@@ -22472,7 +22501,7 @@ return function(E,P)
   return E.finitePosition(position)and finite(range)and range>0 and range<=32 and E.distance(root.Position,position)<=range
  end
  function E.openBoss(o,id,current)
-  if not current()or not P.fullClear(o.floor)or id~=o.floor.gate then return false end
+  if not current()or not P.bossReady(o.floor,o.focusBoss)or id~=o.floor.gate then return false end
   local chosen,prompt=bossPrompt()
   if not prompt or prompt.Enabled~=true or not current()then return false end
   local anchor,position=E.anchor(prompt);local root=E.getRoot();local range=prompt.MaxActivationDistance
@@ -22495,7 +22524,7 @@ return function(E,P)
   return pcall(fire,remote)
  end
  function E.walkBoss(o,id,current)
-  if safe()or not current()or not P.fullClear(o.floor)or id~=o.floor.gate then return false end
+  if safe()or not current()or not P.bossReady(o.floor,o.focusBoss)or id~=o.floor.gate then return false end
   local function owns()return current()and not safe()end
   local point=P.center(o.floor,id);local root=E.getRoot()
   if not point or not root or not E.finitePosition(root.Position)then return false end
@@ -23053,9 +23082,9 @@ return function(E)
    end
    if E.hasGift()then status(s,'Collecting announced presents in '..s.world..'.');return false end
    E.pause(own)
-   if o.now-s.since>=45 then
+   if o.now-s.since>=240 then
     attempted[s.world]=true;s.phase='choose';choose(s,o)
-    status(s,'Present target unconfirmed after 45 seconds; preserving native progress and returning or checking the next world.')
+    status(s,'Present target unconfirmed after 240 seconds; preserving native progress and returning or checking the next world.')
     return true
    end
    status(s,'Approaching announced presents; waiting for a current-world gift.')
@@ -23211,7 +23240,7 @@ return function(E)
   local c=E.context();local now=E.clock()
   if type(owner)~='function'or not owner()or not c or c.world~=world or type(c.mapId)~='string'or not point(c.position)then return'Present location is not replicated yet.'end
   local captured={world=c.world,mapId=c.mapId,source=c.source,character=c.character,root=c.root,epoch=c.epoch}
-  if not plan or plan.drop~=drop or not same(plan.context,c)then plan={drop=drop,context=captured,visits={},areas=0,nextAt=0}end
+  if not plan or plan.drop~=drop or not same(plan.context,c)then plan={drop=drop,context=captured,visits={},attempts={},areas=0,nextAt=0}end
   if now<plan.nextAt then return'Searching for an eligible present; waiting between observed locations.'end
   local rows,areas=E.scan(c);rows=type(rows)=='table'and rows or{};areas=type(areas)=='table'and areas or{}
   local candidates={}
@@ -23219,27 +23248,94 @@ return function(E)
    if point(h.point)then S.remember(world,c.mapId,c.source,h.point);candidates[#candidates+1]=h end
   end
   for _,p in ipairs(memory(world,c.mapId,c.source).points)do candidates[#candidates+1]={point=p,source='remembered gift location',priority=3,cached=true}end
-  if plan.areas<12 then for _,h in ipairs(areas)do if point(h.point)and distance(h.point,c.position)>=4096 then local a=table.clone(h);a.priority=4;candidates[#candidates+1]=a end end end
+  if plan.areas<32 then for _,h in ipairs(areas)do if point(h.point)and distance(h.point,c.position)>=4096 then local a=table.clone(h);a.priority=h.kind=='sweep'and 5 or 4;candidates[#candidates+1]=a end end end
   local best,rank,score
   for _,h in ipairs(candidates)do
-   local k=key(h.point);local r=h.priority or 1;local limit=r==4 and 1 or 2
-   if(plan.visits[k]or 0)>=limit then continue end
-   local d=distance(h.point,c.position);local metric=r==4 and-d or d
+   local k=key(h.point);local r=h.priority or 1;local limit=r>=4 and 1 or 2
+   if(plan.visits[k]or 0)>=limit or(plan.attempts[k]or 0)>=2 then continue end
+   local d=distance(h.point,c.position);local metric=d
    if not best or r<rank or r==rank and metric<score then best,rank,score=h,r,metric end
   end
   if not best then return'Present location is not replicated; no further observed search points are available for this drop.'end
-  plan.nextAt=now+3;local k=key(best.point);plan.visits[k]=(plan.visits[k]or 0)+1
-  if rank==4 then plan.areas+=1 end
+  local k=key(best.point)
   local function current()return owner()and same(captured,E.context())and E.current(best,c)==true end
   if not current()then return'Present search observation changed; waiting for a fresh location.'end
-  E.move(copy(best.point),current,best)
-  return rank==4 and('Searching observed map areas for an unloaded present ('..plan.areas..'/12).')or'Approaching an observed present location; attacks wait for native eligibility.'
+  plan.attempts[k]=(plan.attempts[k]or 0)+1
+   local moved=E.move(copy(best.point),current,best)
+   plan.nextAt=E.clock()+2
+   if moved~=true or not current()then return'Discovery movement unconfirmed; rechecking observed search points.'end
+   plan.visits[k]=(plan.visits[k]or 0)+1
+   if rank>=4 then plan.areas+=1 end
+  return rank>=4 and('Searching observed map areas for an unloaded present ('..plan.areas..'/32).')or'Approaching an observed present location; attacks wait for native eligibility.'
  end
  return S
 end
 
  end)()
+-- BEGIN DISCOVERY HELPERS
+local function discoveryBounds(world)
+    local cfg, source = module('Config.OverworldMode')
+    if not cfg or type(cfg.getAreaMap) ~= 'function' or not finite(cfg.AREA_SPAN) or cfg.AREA_SPAN <= 0 then return nil end
+    local ok, mapId, origin = pcall(cfg.getAreaMap, world)
+    if not ok or type(mapId) ~= 'string' or mapId == '' or not isFiniteVector3(origin)
+        or not moduleCurrent('Config.OverworldMode', source) then return nil end
+    return { mapId = mapId, origin = origin, half = cfg.AREA_SPAN / 2, source = source }
+end
+
+local function discoveryPoint(value)
+    if isFiniteVector3(value) then return { x = value.X, y = value.Y, z = value.Z } end
+    if type(value) == 'table' and finite(value.x) and finite(value.y) and finite(value.z) then
+        return { x = value.x, y = value.y, z = value.z }
+    end
+end
+
+local function pointInDiscoveryWorld(world, value)
+    local point, bounds = discoveryPoint(value), discoveryBounds(world)
+    return point ~= nil and bounds ~= nil and math.abs(point.x - bounds.origin.X) <= bounds.half
+        and math.abs(point.z - bounds.origin.Z) <= bounds.half
+end
+
+local function discoverySweep(context, origin)
+    local points = {}
+    if not context or not pointInDiscoveryWorld(context.world, origin) then return points end
+    local directions = { { 1, 0 }, { 0.707, 0.707 }, { 0, 1 }, { -0.707, 0.707 },
+        { -1, 0 }, { -0.707, -0.707 }, { 0, -1 }, { 0.707, -0.707 } }
+    for _, radius in ipairs({ 320, 640, 960, 1280 }) do
+        for _, direction in ipairs(directions) do
+            local point = { x = origin.x + radius * direction[1], y = origin.y, z = origin.z + radius * direction[2] }
+            if pointInDiscoveryWorld(context.world, point) then
+                points[#points + 1] = { point = point, kind = 'sweep', source = 'bounded native-world search' }
+            end
+        end
+    end
+    return points
+end
+
+local function moveDiscoveryPoint(point, owner, context)
+    if not owner() or not context or not pointInDiscoveryWorld(context.world, point) then return false end
+    local destination = Vector3.new(point.x, point.y, point.z)
+    if workspace.StreamingEnabled then
+        if not Hub.awaitMovementStream or not Hub.awaitMovementStream(destination, 2, owner, 'discovery') or not owner() then return false end
+    end
+    local included = {}
+    if context.map then included[#included + 1] = context.map end
+    if workspace.Terrain then included[#included + 1] = workspace.Terrain end
+    if #included == 0 or not owner() then return false end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Include
+    params.FilterDescendantsInstances = included
+    params.RespectCanCollide = true
+    local hit = workspace:Raycast(destination + Vector3.new(0, 60, 0), Vector3.new(0, -240, 0), params)
+    if not hit or not isFiniteVector3(hit.Position) or not isFiniteVector3(hit.Normal) or hit.Normal.Y < 0.5
+        or not pointInDiscoveryWorld(context.world, hit.Position) or math.abs(hit.Position.Y - point.y) > 180 or not owner() then return false end
+    local inside = hit.Instance and (hit.Instance == workspace.Terrain or context.map and hit.Instance:IsDescendantOf(context.map))
+    if not inside or (hit.Instance ~= workspace.Terrain and hit.Instance.CanCollide ~= true) or not owner() then return false end
+    return teleportCharacterTo(hit.Position + Vector3.new(0, 3, 0), nil, owner, true) == true and owner()
+end
+-- END DISCOVERY HELPERS
+
  local mapBindings={}
+ local discoveryOrigins={}
  local function giftSearchContext()
   local o=observe(false);local n=o.native
   if not o.ready or o.mode~='overworld'or not text(o.area)or not o.position or not n or n.travelBusy~=false
@@ -23260,18 +23356,26 @@ end
   if ok and isFiniteVector3(p)then return{x=p.X,y=p.Y,z=p.Z}end
  end
  local function ecsGift(ent,world)
-  local C,ecs=Components,ecsWorld
-  if not C or not ecs or not C.Team or not C.DisplayName or not C.OverworldBoss or not C.CurrentHealth or not C.Position or not C.Dying or not C.KnockedOut then return nil end
-  local ok,p=pcall(function()
-   local team=ecs:get(ent,C.Team);local boss=ecs:get(ent,C.OverworldBoss);local hp=ecs:get(ent,C.CurrentHealth)
-   if type(team)~='string'or(team:lower()~='enemy'and team:lower()~='hostile'and team:lower()~='monster')
-    or ecs:get(ent,C.DisplayName)~=CHRISTMAS_GIFT_NAME or type(boss)~='table'or boss.worldId~=world
-    or not finite(hp)or hp<=0 or ecs:has(ent,C.Dying)~=false or ecs:has(ent,C.KnockedOut)~=false then return nil end
-   local pos=ecs:get(ent,C.Position);if isFiniteVector3(pos)then return{x=pos.X,y=pos.Y,z=pos.Z}end
-  end)
-  return ok and p or nil
- end
- local function searchScan(c)
+    local C, ecs = Components, ecsWorld
+    if not C or not ecs or not C.Team or not C.DisplayName or not C.CurrentHealth or not C.Position
+        or not C.Dying or not C.KnockedOut then return nil end
+    local ok, position = pcall(function()
+        local team, health = ecs:get(ent, C.Team), ecs:get(ent, C.CurrentHealth)
+        if type(team) ~= 'string' or (team:lower() ~= 'enemy' and team:lower() ~= 'hostile' and team:lower() ~= 'monster')
+            or ecs:get(ent, C.DisplayName) ~= CHRISTMAS_GIFT_NAME or not finite(health) or health <= 0
+            or ecs:has(ent, C.Dying) ~= false or ecs:has(ent, C.KnockedOut) ~= false then return nil end
+        local point = ecs:get(ent, C.Position)
+        if not isFiniteVector3(point) then return nil end
+        local boss = C.OverworldBoss and ecs:get(ent, C.OverworldBoss)
+        if boss ~= nil then
+            if type(boss) ~= 'table' or boss.worldId ~= world then return nil end
+        elseif not pointInDiscoveryWorld(world, point) then return nil end
+        return { x = point.X, y = point.Y, z = point.Z }
+    end)
+    return ok and position or nil
+end
+
+local function searchScan(c)
   local hints,areas={},{}
   if Components and Components.Team and ecsWorld then
    pcall(function()local count=0;for ent in ecsWorld:query(Components.Team)do
@@ -23280,7 +23384,13 @@ end
     if p then hints[#hints+1]={point=p,kind='ecs',entity=ent,source='far replicated gift',priority=1}end
    end end)
   end
-  if not c.map then return hints,areas end
+  local origin=discoveryOrigins[c.world]
+   if not origin or origin.source~=c.source or origin.character~=c.character or origin.epoch~=c.epoch then
+    origin={source=c.source,character=c.character,epoch=c.epoch,position=c.position};discoveryOrigins[c.world]=origin
+   end
+   local sweep=discoverySweep(c,origin.position)
+   for _,area in ipairs(sweep)do areas[#areas+1]=area end
+   if not c.map then return hints,areas end
   local ok,tagged=pcall(collection.GetTagged,collection,'OverworldCampMarker')
   if ok and type(tagged)=='table'and #tagged<=1024 then
    for _,object in ipairs(tagged)do
@@ -23297,29 +23407,75 @@ end
    local name=object.Name:lower();local safe=not(name:find('gate',1,true)or name:find('portal',1,true)or name:find('rift',1,true)or name:find('dungeon',1,true))
    if safe then
     local p=object:IsA('BasePart')and location(object)
-    if p then areas[#areas+1]={point=p,kind='landmark',object=object,source='observed map waypoint',streamOnly=true}end
+    if p then areas[#areas+1]={point=p,kind='landmark',object=object,source='observed map waypoint'}end
     for _,child in ipairs(object:GetChildren())do if #stack<128 then stack[#stack+1]=child end end
    end
   end
   return hints,areas
  end
+Hub.moveFarmDiscovery = function(position, owner, area)
+    local captured = giftSearchContext()
+    if not captured then return false end
+    if area.discoverySource and (area.discoverySource ~= captured.source or area.discoveryMap ~= captured.map
+        or area.discoveryEpoch ~= captured.epoch) then return false end
+    local function current()
+        if not owner() then return false end
+        local fresh = giftSearchContext()
+        return fresh ~= nil and fresh.world == captured.world and fresh.map == captured.map and fresh.source == captured.source
+            and fresh.character == captured.character and fresh.root == captured.root and fresh.epoch == captured.epoch
+    end
+    return moveDiscoveryPoint(discoveryPoint(position), current, captured)
+end
+
+Hub.farmDiscoveryAreas = function(world, origin, filter)
+    local context = giftSearchContext()
+    if not context or context.world ~= world then return {} end
+    local result = {}
+    if Components and Components.Team and Components.DisplayName and Components.Position and Components.CurrentHealth
+        and Components.Dying and Components.KnockedOut and ecsWorld then
+        pcall(function()
+            local count = 0
+            for ent, team, name, position in ecsWorld:query(Components.Team, Components.DisplayName, Components.Position) do
+                count += 1
+                if count > 4096 or #result >= 64 then break end
+                local health = ecsWorld:get(ent, Components.CurrentHealth)
+                if teamIsEnemy(team) and type(name) == 'string' and #name > 0 and #name <= 128 and matchesEnemyTarget(name, filter)
+                    and finite(health) and health > 0 and ecsWorld:has(ent, Components.Dying) == false
+                    and ecsWorld:has(ent, Components.KnockedOut) == false and pointInDiscoveryWorld(world, position) then
+                    result[#result + 1] = { position = position, names = { name }, source = 'observed distant enemy' }
+                end
+            end
+        end)
+    end
+    local _, areas = searchScan(context)
+    for _, area in ipairs(areas) do
+        if #result >= 64 then break end
+        if pointInDiscoveryWorld(world, area.point) then
+            result[#result + 1] = { position = Vector3.new(area.point.x, area.point.y, area.point.z), names = {},
+                exploratory = true, source = area.source }
+        end
+    end
+    for _, area in ipairs(discoverySweep(context, origin)) do
+        if #result >= 96 then break end
+        result[#result + 1] = { position = Vector3.new(area.point.x, area.point.y, area.point.z), names = {},
+            exploratory = true, source = area.source }
+    end
+    for _, area in ipairs(result) do
+        area.discoverySource, area.discoveryMap, area.discoveryEpoch = context.source, context.map, context.epoch
+    end
+    return result
+end
+
  local giftSearch=newGiftSearch({clock=os.clock,context=giftSearchContext,scan=searchScan,
   current=function(h,c)
-   if h.cached then return true end
+   if h.cached or h.kind=='sweep'then return pointInDiscoveryWorld(c.world,h.point)end
    if h.kind=='ecs'then local p=ecsGift(h.entity,c.world);return p and(p.x-h.point.x)^2+(p.y-h.point.y)^2+(p.z-h.point.z)^2<=1024 or false end
    local object=h.object
    if not object or not c.map or not object:IsDescendantOf(c.map)or h.kind=='marker'and object:GetAttribute('CampId')~='christmas-gift'then return false end
    local p=location(object);return p and(p.x-h.point.x)^2+(p.y-h.point.y)^2+(p.z-h.point.z)^2<=64 or false
   end,
-  move=function(p,owner,h)
-   local destination=Vector3.new(p.x,p.y+4,p.z)
-   if h.streamOnly then return Hub.awaitMovementStream and Hub.awaitMovementStream(destination,2,owner,'present search')or false end
-   local root=getCharacterRoot()
-   if root and isFiniteVector3(root.Position)and(root.Position.X-p.x)^2+(root.Position.Y-p.y)^2+(root.Position.Z-p.z)^2<=3600
-    and workspace.StreamingEnabled and Hub.awaitMovementStream then
-    if not Hub.awaitMovementStream(destination,2,owner,'present search')then return false end
-   end
-   return teleportCharacterTo(destination,nil,owner,true)
+  move=function(p,owner)
+   return moveDiscoveryPoint(p,owner,giftSearchContext())
   end})
  local function rememberVisibleGift(gift)
   local c=giftSearchContext()
@@ -23331,7 +23487,7 @@ end
  local function approachPresent(world,owner)
   local g=giftObserver.read()
   if g.known~=true or g.drop==nil or g.worlds[world]~=true or not owner()then return'Waiting for confirmed present spawn progress.'end
-  local function currentSearch()return owner()and Hub.Presents and Hub.Presents.targetAllowed(true)end
+  local function currentSearch()return owner()and presentTarget()==nil and Hub.Presents and Hub.Presents.targetAllowed(true)end
   return giftSearch.tick(world,g.drop,currentSearch)
  end
 
@@ -23372,6 +23528,53 @@ Runtime.cleanupHandlers[#Runtime.cleanupHandlers+1]=function()Hub.Presents.suspe
  end)()
 end
 -- END AUTO PRESENTS RUNTIME
+
+-- BEGIN DISCOVERY CACHE
+Hub.mergeFarmDiscoveryAreas = function(memory, rows)
+    local reference = rows[1]
+    if reference and reference.discoverySource then
+        for i = #memory.areas, 1, -1 do
+            local area = memory.areas[i]
+            if area.discoverySource and (area.discoverySource ~= reference.discoverySource
+                or area.discoveryMap ~= reference.discoveryMap or area.discoveryEpoch ~= reference.discoveryEpoch) then
+                table.remove(memory.areas, i)
+            end
+        end
+    end
+    local changed = false
+    for _, area in ipairs(rows) do
+        local previous
+        for _, old in ipairs(memory.areas) do
+            if (old.position - area.position).Magnitude < 64 then previous = old; break end
+        end
+        if previous then
+            for _, name in ipairs(area.names) do
+                if not table.find(previous.names, name) and #previous.names < 16 then
+                    previous.names[#previous.names + 1] = name
+                    changed = true
+                end
+            end
+            if #area.names > 0 then
+                if previous.exploratory then previous.lastAttemptAt = nil end
+                previous.exploratory = nil
+                previous.discoverySource, previous.discoveryMap, previous.discoveryEpoch =
+                    area.discoverySource, area.discoveryMap, area.discoveryEpoch
+            end
+        else
+            if #memory.areas >= 96 and #area.names > 0 then
+                for i, old in ipairs(memory.areas) do
+                    if old.exploratory then table.remove(memory.areas, i); break end
+                end
+            end
+            if #memory.areas < 96 then
+                memory.areas[#memory.areas + 1] = area
+                changed = true
+            end
+        end
+    end
+    return changed
+end
+-- END DISCOVERY CACHE
 
 -- BEGIN FARM IDLE EXPLORATION
 do
@@ -23482,13 +23685,7 @@ do
   local position,name=getEcsEnemyPosition(target),getEcsEnemyName(target)
   if not isFiniteVector3(position)or type(name)~='string'or name==''or #name>128 or not same(c)then return false end
   local w=state(c.world);w.idleSince,w.idleScope,w.lastCheckedAt=nil,nil,nil
-  for _,area in ipairs(w.areas)do
-   if(area.position-position).Magnitude<120 then
-    if not table.find(area.names,name)and #area.names<16 then area.names[#area.names+1]=name end;return true
-   end
-  end
-  if #w.areas>=32 then return false end
-  w.areas[#w.areas+1]={position=position,names={name},source='observed live current-world enemy'};return true
+    return Hub.mergeFarmDiscoveryAreas(w,{{position=position,names={name},source='observed live current-world enemy'}})
  end
  Hub.tickFarmExplore=function(generation,filter,skipImmune)
   local c,pauseReason=context(generation)
@@ -23502,6 +23699,12 @@ do
    else return status(true,'Waiting for the previous exploration movement to finish.')end
   end
   local w=state(c.world);local available=availability(filter,skipImmune)
+   if available==false and Hub.farmDiscoveryAreas and os.clock()>=(w.nextDiscoveryAt or 0)then
+    w.nextDiscoveryAt=os.clock()+2
+    w.origin=w.origin or{x=c.root.Position.X,y=c.root.Position.Y,z=c.root.Position.Z}
+    local rows=Hub.farmDiscoveryAreas(c.world,w.origin,filter)
+    Hub.mergeFarmDiscoveryAreas(w,rows)
+   end
   if not same(c)then w.idleSince,w.idleScope,w.lastCheckedAt=nil,nil,nil;return false end
   if available==nil then w.idleSince,w.idleScope,w.lastCheckedAt=nil,nil,nil;return status(false,'Enemy availability is unconfirmed; exploration paused.')end
   if available then w.idleSince,w.idleScope,w.lastCheckedAt=nil,nil,nil;return false end
@@ -23509,12 +23712,13 @@ do
   if not sameScope(w.idleScope,c)or not w.lastCheckedAt or now-w.lastCheckedAt>2 then w.idleSince=nil end
   w.idleScope,w.lastCheckedAt=c,now;w.idleSince=w.idleSince or now
   if now-w.idleSince<1.5 or now<S.nextMoveAt then return status(true,'No matching enemies available; checking known enemy areas...')end
-  local best,bestAt,bestDistance
+  local best,bestAt,bestDistance,bestRank
   for _,area in ipairs(w.areas)do
-   local matches=false;for _,name in ipairs(area.names)do if matchesEnemyTarget(name,filter)then matches=true;break end end
+   local matches=area.exploratory==true;for _,name in ipairs(area.names)do if matchesEnemyTarget(name,filter)then matches=true;break end end
+   local rank=area.exploratory==true and 1 or 0
    local distance=(area.position-c.root.Position).Magnitude;local at=area.lastAttemptAt or-math.huge
    if matches and distance>=200 and distance<=2500 and now-at>=30
-    and(not best or at<bestAt or(at==bestAt and distance<bestDistance))then best,bestAt,bestDistance=area,at,distance end
+    and(not best or rank<bestRank or(rank==bestRank and(at<bestAt or(at==bestAt and distance<bestDistance))))then best,bestAt,bestDistance,bestRank=area,at,distance,rank end
   end
   if not best then return status(false,'No known distant area matches the current enemy selection.')end
   local job={thread=coroutine.running(),context=c,area=best,deadline=now+8};S.job=job;best.lastAttemptAt=now;S.nextMoveAt=now+2
@@ -23523,6 +23727,7 @@ do
   end
   local ok,moved=pcall(function()
    status(true,'Exploring a known enemy area; waiting for local activation...')
+   if Hub.moveFarmDiscovery then return Hub.moveFarmDiscovery(best.position,owns,best)==true and same(c)end
    if not owns()then return false end
    if workspace.StreamingEnabled then
     if type(Hub.awaitMovementStream)~='function'or not Hub.awaitMovementStream(best.position,2,owns,'farm exploration')or not owns()then return false end
