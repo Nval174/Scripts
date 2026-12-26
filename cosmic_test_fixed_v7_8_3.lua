@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Dungeon Boss Focus fix5. Run the complete bundle.
+-- Cosmic Hub v7.8.16 Trait Pools and Fast Reroll fix6. Run the complete bundle.
 -- BEGIN COSMIC PRESENTS FIX3 UPGRADE
 do
     if game.GameId ~= 10778033190 then return end
@@ -170,7 +170,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_dungeon_focus_fix5_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_traits_fix6_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -3700,53 +3700,147 @@ Hub.buildBossCatalog = function()
     return list
 end
 
-Hub.buildTraitCatalog = function()
-    local traits = {}
-    local seen = {}
-    local function addTrait(id)
-        if type(id) == "string" and id ~= "" and not seen[id] then
-            seen[id] = true
-            traits[#traits + 1] = id
-        end
+-- BEGIN NATIVE TRAIT POLICY
+Hub.TraitPolicy=(function()
+ local P={}
+ local function clean(v)return type(v)=='string'and string.match(v,'^%s*(.-)%s*$')or''end
+ local function base(v)return string.lower((string.gsub(clean(v),'%d+$','')))end
+ function P.match(id,names,anyTier)
+  if type(id)~='string'or id==''then return false end
+  for _,name in ipairs(names)do
+   if string.lower(id)==string.lower(clean(name))or(anyTier==true and base(id)==base(name))then return true end
+  end
+  return false
+ end
+ function P.targets(defs,names,anyTier)
+  local selected,unknown={},{}
+  local ids=defs.ids()
+  for _,name in ipairs(names)do
+   local found=false
+   for _,id in ipairs(ids)do
+    if P.match(id,{name},anyTier)then selected[id]=true;found=true end
+   end
+   if not found then unknown[#unknown+1]=clean(name)end
+  end
+  return selected,unknown
+ end
+ function P.prepare(snapshot,uid,slot,pool,targets,automatic)
+  local ok,state,note=pcall(function()
+   local defs=snapshot.binding.defs
+   if pool~='normal'and pool~='holiday'then return nil,'Select a native trait pool.'end
+   if not defs.isPoolOpen(pool,snapshot.running)then return nil,'The holiday trait pool is closed.'end
+   local unit=snapshot.champions[uid]
+   if type(unit)~='table'or type(unit.traits)~='table'then return nil,'The selected champion is unavailable.'end
+   if not defs.isSlotId(slot)or not defs.isSlotUnlocked(unit,slot)then return nil,'The selected trait slot is locked.'end
+   if defs.duplicateSlot(unit)~=nil then return nil,'Resolve the duplicate trait in the native trait picker first.'end
+   local limited=snapshot.binding.rules.traitsAtTeamLimit(snapshot.champions,snapshot.equipped,uid)
+   local blocked=defs.unrollable(unit,slot,limited)
+   local eligible={}
+   for id in pairs(targets)do
+    if defs.tryGet(id)and defs.rollsIn(id,pool)and not blocked[id]and defs.meetsRequirements(id,unit)then eligible[id]=true end
+   end
+   if automatic and next(eligible)==nil then return nil,'No selected target can roll for this champion, slot and pool.'end
+   local currency=defs.REROLL_CURRENCIES[pool]
+   local cost=defs.REROLL_COST
+   if currency~=(pool=='normal'and'trait_tokens'or'holiday_trait_tokens')or type(cost)~='number'or cost~=1 then
+    return nil,'The native trait cost contract changed.'
+   end
+   local balance=snapshot.items[currency]
+   if type(balance)~='number'or balance~=balance or balance<cost then return nil,'Not enough '..currency..'.'end
+   return {uid=uid,slot=slot,pool=pool,unit=unit,eligible=eligible,blocked=blocked,currency=currency,cost=cost,balance=balance}
+  end)
+  if not ok then return nil,'Native trait eligibility is not ready.'end
+  return state,note
+ end
+ function P.result(ok,res,defs,state)
+  if ok and type(res)=='table'and res.success==true and type(res.traitId)=='string'and res.traitId~=''then
+   local valid,record=pcall(defs.tryGet,res.traitId)
+   if valid and type(record)=='table'then
+    if state then
+     local checked,allowed=pcall(function()
+      return defs.rollsIn(res.traitId,state.pool)and not state.blocked[res.traitId]and defs.meetsRequirements(res.traitId,state.unit)
+     end)
+     if not checked or not allowed then return false,'The reply does not match the captured native trait eligibility. Auto Trait paused.'end
     end
-    if type(UiIconsConfig) == "table" and type(UiIconsConfig.Traits) == "table" then
-        for k, v in pairs(UiIconsConfig.Traits) do
-            if type(k) == "string" then addTrait(k)
-            elseif type(v) == "string" then addTrait(v) end
-        end
-    end
-    local function scanFolderForTraits(rootFolder)
-        if not rootFolder then return end
-        for _, inst in ipairs(rootFolder:GetDescendants()) do
-            if inst:IsA("ModuleScript") and string.find(string.lower(inst.Name), "trait", 1, true) then
-                local mod = safeRequire(inst)
-                if type(mod) == "table" then
-                    for k, v in pairs(mod) do
-                        if type(k) == "string" and type(v) == "table" and (v.id or v.displayName or v.name or v.weight or v.rarity or v.tiers) then
-                            addTrait(v.id or k)
-                            if type(v.tiers) == "table" then
-                                for tierKey, tierVal in pairs(v.tiers) do
-                                    if type(tierVal) == "table" and type(tierVal.id) == "string" then
-                                        addTrait(tierVal.id)
-                                    elseif type(tierKey) == "number" or type(tierKey) == "string" then
-                                        addTrait(tostring(v.id or k) .. tostring(tierKey))
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
-    scanFolderForTraits(ConfigFolder)
-    scanFolderForTraits(SharedFolder)
-    for _, id in ipairs(Config.Traits.VerifiedTraits) do
-        addTrait(id)
-    end
-    table.sort(traits)
-    return traits
+    return true,res.traitId
+   end
+   return false,'The server returned an unknown trait. Auto Trait paused.'
+  end
+  if ok and type(res)=='table'and res.success~=true then
+   return false,tostring(res.reason or res.error or res.message or'The server rejected the trait roll.')
+  end
+  return false,'The trait roll did not return a valid trait identity. Auto Trait paused.'
+ end
+ return P
+end)()
+-- END NATIVE TRAIT POLICY
+
+-- BEGIN NATIVE TRAIT BINDING
+do
+ local paths={'Shared.TraitDefs','Shared.ChampionRules','Packages.Fusion','Client.services.ClientDataService','Client.services.ClientLiveEventService'}
+ local cached
+ local function locate(path)
+  local node=ReplicatedStorage
+  for part in string.gmatch(path,'[^.]+')do node=node and node:FindFirstChild(part);if not node then return nil end end
+  return node
+ end
+ Hub.traitBindingCurrent=function(binding)
+  if type(binding)~='table'then return false end
+  for _,path in ipairs(paths)do if locate(path)~=binding.sources[path]then return false end end
+  return true
+ end
+ Hub.resolveNativeTraitBinding=function()
+  if cached and Hub.traitBindingCurrent(cached)then return cached end
+  cached=nil
+  local sources,exports={},{}
+  for _,path in ipairs(paths)do
+   local module=locate(path)
+   if not module or not module:IsA('ModuleScript')then return nil end
+   local value=safeRequire(module)
+   if type(value)~='table'or locate(path)~=module then return nil end
+   sources[path],exports[path]=module,value
+  end
+  local binding={sources=sources,defs=exports[paths[1]],rules=exports[paths[2]],fusion=exports[paths[3]],data=exports[paths[4]],events=exports[paths[5]]}
+  for _,name in ipairs({'ids','tryGet','rollsIn','isPoolOpen','isSlotId','isSlotUnlocked','duplicateSlot','unrollable','meetsRequirements'})do
+   if type(binding.defs[name])~='function'then return nil end
+  end
+  if type(binding.defs.REROLL_CURRENCIES)~='table'or type(binding.rules.traitsAtTeamLimit)~='function'
+   or type(binding.fusion.peek)~='function'or type(binding.data.Fusion)~='table'then return nil end
+  if not Hub.traitBindingCurrent(binding)then return nil end
+  cached=binding;return binding
+ end
+ Hub.readNativeTraitSnapshot=function()
+  local b=Hub.resolveNativeTraitBinding()
+  if not b then return nil,'Native trait data is not ready.'end
+  local ok,result=pcall(function()
+   local states=b.data.Fusion
+   local champions=b.fusion.peek(states.Champions)
+   local items=b.fusion.peek(states.Items)
+   local equipped=b.fusion.peek(states.EquippedChampions)
+   local running=b.fusion.peek(b.events.Running)
+   if type(champions)~='table'or type(items)~='table'or type(equipped)~='table'then return nil end
+   return {binding=b,champions=champions,items=items,equipped=equipped,running=running}
+  end)
+  if not ok or not result or not Hub.traitBindingCurrent(b)then return nil,'Native trait data is not ready.'end
+  return result
+ end
+ Hub.buildTraitCatalog=function()
+  local module=locate('Shared.TraitDefs')
+  if not module or not module:IsA('ModuleScript')then return {}end
+  local defs=safeRequire(module)
+  if type(defs)~='table'or type(defs.ids)~='function'or type(defs.tryGet)~='function'then return {}end
+  local ok,ids=pcall(defs.ids)
+  if not ok or type(ids)~='table'or locate('Shared.TraitDefs')~=module then return {}end
+  local out,seen={},{}
+  for _,id in ipairs(ids)do
+   local record=type(id)=='string'and defs.tryGet(id)
+   if type(record)=='table'and not record.retired and not seen[id]then seen[id]=true;out[#out+1]=id end
+  end
+  table.sort(out);return out
+ end
 end
+-- END NATIVE TRAIT BINDING
+
 
 -- ============================================================================
 -- ESTADO RUNTIME: RAID / BOSS / LIVESTORE / TRAITS / QUESTS / SUMMONS
@@ -11117,7 +11211,7 @@ Hub.actionControls = {
     MerchantQty1 = "merchant", MerchantQty10 = "merchant", MerchantQtyMax = "merchant",
     AutoSummonContinuousToggle = "summon", SummonWorldBannerSelect = "summon",
     SummonLuckBoosterSelect = "summon", AutoSummonAmountSelect = "summon",
-    AutoTraitRoll = "trait", TraitSlotSelect = "trait",
+    AutoTraitRoll = "trait", TraitSlotSelect = "trait", TraitPoolSelect = "trait",
     CustomTraitTargets = "trait", TargetTraitsSelect = "trait", MatchBaseTraitName = "trait",
     AutoOpenBossChests = "chest", AutoOpenRaidChests = "chest", AutoOpenRaidKeyChests = "chest",
     RaidFarmingTeamSelect = "chest", RaidDropTeamSelect = "chest",
@@ -11234,6 +11328,7 @@ Hub.captureRegisteredSettings = function()
                 end
             end
             entry.value = record.multi and values or (values[1] or "")
+            if id == "TargetTraitsSelect" and Hub.captureTraitTargetSettingsSelection then entry.value = Hub.captureTraitTargetSettingsSelection() end
             if id=="SummonWorldBannerSelect" and Hub.captureSummonSettingsSelection then entry.bannerIds=Hub.captureSummonSettingsSelection() end
             if id == "TraitChampSelect" and Hub.captureTraitSettingsSelection then
                 entry.value, entry.identity = Hub.captureTraitSettingsSelection(), "traitUid"
@@ -11253,6 +11348,7 @@ Hub.applyRegisteredSetting = function(id, entry)
     if not record or record.kind ~= entry.kind or (entry.kind == "AddDropdown" and record.multi ~= entry.multi) then return true end
     local value = entry.value
     if id=="SummonWorldBannerSelect" and Hub.restoreSummonSettingsSelection then return Hub.restoreSummonSettingsSelection(value,entry.bannerIds) end
+    if id == "TargetTraitsSelect" and Hub.restoreTraitTargetSettingsSelection then return Hub.restoreTraitTargetSettingsSelection(value) end
     if entry.identity == "traitUid" then
         return Hub.restoreTraitSettingsSelection and Hub.restoreTraitSettingsSelection(value) == true or false
     end
@@ -11298,7 +11394,7 @@ Hub.settingsActivationReady = function(id)
             and not Hub.pendingSettingsControls.TowerAutoForfeit and not Hub.pendingSettingsControls.TowerForfeitFloor
             and Hub.getSelectedTowerKind and Hub.getSelectedTowerKind() ~= nil
     end
-    if id == "AutoTraitRoll" then return not Hub.pendingSettingsControls.TraitChampSelect and not Hub.pendingSettingsControls.TargetTraitsSelect end
+    if id == "AutoTraitRoll" then return not Hub.pendingSettingsControls.TraitChampSelect and not Hub.pendingSettingsControls.TargetTraitsSelect and not Hub.pendingSettingsControls.TraitPoolSelect and not Hub.pendingSettingsControls.FastTraitReroll end
     if id == "AutoSummonContinuousToggle" then return not Hub.pendingSettingsControls.SummonWorldBannerSelect end
     if id == "AutoBuyMerchants" then return not Hub.pendingSettingsControls.MerchantSelect and not Hub.pendingSettingsControls.MerchantOfferSelect end
     if id == "AutoRaidMain" then
@@ -13776,6 +13872,10 @@ local function buildTraitTab()
     local customTargetTraitsText = ""
     local selectedChampUidForTrait = nil
     local selectedTraitSlot = Config.Traits.DefaultSlot
+    local selectedTraitPool = "normal"
+    local AutoTraitToggle, TargetTraitsDropdown
+    local traitTargetUiUpdating = false
+    local traitStatusLastAt = -math.huge
     local pauseAutoTrait
 
     local function isKnownTraitChampion(uid, owned)
@@ -13848,7 +13948,13 @@ local function buildTraitTab()
         Content = T("Selecione um Champion abaixo ou ative o Refresh Champions.", "Select a Champion below or enable Refresh Champions.")
     })
 
-    local function updateTraitStatusParagraph(extraNote)
+    local function updateTraitStatusParagraph(extraNote, force)
+        local now = os.clock()
+        if not force and now - traitStatusLastAt < 0.1 then return end
+        traitStatusLastAt = now
+        local snapshot = Hub.readNativeTraitSnapshot()
+        local currency = selectedTraitPool == "holiday" and "holiday_trait_tokens" or "trait_tokens"
+        local balance = snapshot and snapshot.items[currency]
         local uid = selectedChampUidForTrait
         local cName = (uid and liveStoreState.championNames[uid]) or L("Nenhum", "None")
         local trTbl = uid and liveStoreState.championTraits[uid] or nil
@@ -13859,10 +13965,13 @@ local function buildTraitTab()
             tostring(cName),
             tostring(selectedTraitSlot),
             tostring(curTrait or "?"),
-            tostring(liveStoreState.traitTokens or "?"),
+            tostring(balance or "?"),
             traitRuntimeState.sessionRolls,
             extraNote and ("\n" .. tostring(extraNote)) or ""
         )
+        line = line .. "\nPool: " .. selectedTraitPool .. " | " .. currency .. ": " .. tostring(balance or "?")
+        if traitRuntimeState.targetNote then line = line .. "\n" .. traitRuntimeState.targetNote end
+        if traitRuntimeState.savedTargetNote then line = line .. "\n" .. traitRuntimeState.savedTargetNote end
         setParagraphText(UI.traitStatusParagraph, line)
     end
 
@@ -13902,6 +14011,10 @@ local function buildTraitTab()
     end)
 
     local function refreshTraitChampionsInventory(showNote)
+        if Hub.refreshTraitTargets then Hub.refreshTraitTargets() end
+        for uid in pairs(traitRuntimeState.receipts or {}) do
+            if not isKnownTraitChampion(uid) then traitRuntimeState.receipts[uid] = nil end
+        end
         local vals, mp = collectSelectableChampionsForTrait()
         champLabelToUid = mp
         local kept, keptCount = {}, 0
@@ -14032,7 +14145,7 @@ local function buildTraitTab()
 
     addHubSection(Tabs.Trait, T("Giros e Parada Automática", "Auto Stop & Reroll"))
 
-    local TargetTraitsDropdown = addHubControl(Tabs.Trait, "AddDropdown", "TargetTraitsSelect", {
+    TargetTraitsDropdown = addHubControl(Tabs.Trait, "AddDropdown", "TargetTraitsSelect", {
         Title = T("Traits Desejadas (Auto Stop)", "Desired Traits (Auto Stop)"),
         Values = traitCatalog,
         Multi = true,
@@ -14041,6 +14154,8 @@ local function buildTraitTab()
 
     TargetTraitsDropdown:OnChanged(function(val)
         selectedTargetTraits = {}
+        if not traitTargetUiUpdating then traitRuntimeState.unknownSavedTargets = nil; traitRuntimeState.savedTargetNote = nil end
+        traitRuntimeState.targetNote = nil
         if type(val) == "table" then
             for traitName, enabled in pairs(val) do
                 if enabled == true then
@@ -14052,10 +14167,46 @@ local function buildTraitTab()
         end
     end)
 
+    Hub.captureTraitTargetSettingsSelection = function()
+        local values = Hub.dropdownValues(TargetTraitsDropdown)
+        for _, id in ipairs(traitRuntimeState.unknownSavedTargets or {}) do
+            if not table.find(values, id) then values[#values + 1] = id end
+        end
+        return values
+    end
+    Hub.restoreTraitTargetSettingsSelection = function(values)
+        local ids = Hub.buildTraitCatalog()
+        if #ids == 0 then return false end
+        local chosen, unknown = {}, {}
+        for _, value in ipairs(values) do
+            if table.find(ids, value) then chosen[value] = true else unknown[#unknown + 1] = value end
+        end
+        traitTargetUiUpdating = true
+        TargetTraitsDropdown:SetValues(ids)
+        TargetTraitsDropdown:SetValue(chosen)
+        traitTargetUiUpdating = false
+        traitRuntimeState.unknownSavedTargets = unknown
+        traitRuntimeState.savedTargetNote = #unknown > 0 and ('Unavailable saved trait IDs: ' .. table.concat(unknown, ', ')) or nil
+        updateTraitStatusParagraph(nil, true)
+        return true
+    end
+    Hub.refreshTraitTargets = function()
+        if not Runtime.alive then return end
+        local ids = Hub.buildTraitCatalog()
+        if #ids == 0 or Hub.sameControlValue(TargetTraitsDropdown.Values, ids) then return end
+        Hub.restoreTraitTargetSettingsSelection(Hub.captureTraitTargetSettingsSelection())
+    end
+    task.spawn(function()
+        while Runtime.alive do
+            task.wait(1)
+            if Runtime.alive then Hub.refreshTraitTargets() end
+        end
+    end)
+
     local CustomTraitTargetsInput = addHubControl(Tabs.Trait, "AddInput", "CustomTraitTargets", {
         Title = T("Traits Extras (separadas por vírgula)", "Extra Traits (comma-separated)"),
         Default = "",
-        Placeholder = T("Ex.: Rich, Mythic, Strong3, Genius3", "E.g. Rich, Mythic, Strong3, Genius3"),
+        Placeholder = T("Ex.: CrimsonDemon, HonouredOne, Strong3, Genius3", "E.g. CrimsonDemon, HonouredOne, Strong3, Genius3"),
         Numeric = false,
         Finished = false,
         Callback = function(val)
@@ -14067,6 +14218,19 @@ local function buildTraitTab()
         Title = T("Aceitar Qualquer Tier da Trait", "Accept Any Tier of Selected Trait"),
         Description = T("Para em qualquer nível da trait escolhida (ex: Strong1, Strong2 ou Strong3).", "Stops on any tier of the selected trait (e.g. Strong1, Strong2, or Strong3)."),
         Default = false
+    })
+
+    local TraitPoolDropdown = addHubControl(Tabs.Trait, "AddDropdown", "TraitPoolSelect", {
+        Title = T("Pool da Trait", "Trait Pool"), Values = { "normal", "holiday" }, Multi = false, Default = "normal",
+    })
+    TraitPoolDropdown:OnChanged(function(value)
+        selectedTraitPool = value
+        updateTraitStatusParagraph(nil, true)
+    end)
+
+    local FastTraitToggle = addHubControl(Tabs.Trait, "AddToggle", "FastTraitReroll", {
+        Title = T("Giro Rapido", "Fast Reroll"), Default = true,
+        Description = T("Aguarda cada resposta do servidor sem o atraso extra. OFF usa o slider.", "Waits for each server reply without extra delay. OFF uses the delay slider."),
     })
 
     addHubControl(Tabs.Trait, "AddSlider", "TraitRollDelayMs", {
@@ -14103,76 +14267,80 @@ local function buildTraitTab()
     end
 
     local function isRolledTraitMatched(rolledTraitId)
-        if type(rolledTraitId) ~= "string" or rolledTraitId == "" then return false end
-        local rolledLower = string.lower(rolledTraitId)
-        local rolledBase = normalizeTraitBase(rolledTraitId)
-        local matchBase = MatchBaseTraitToggle.Value == true
-        for _, target in ipairs(traitTargetNames()) do
-            local tLower = string.lower(target)
-            if rolledLower == tLower then
-                return true
-            end
-            if matchBase and rolledBase == normalizeTraitBase(target) then
-                return true
-            end
-        end
-        return false
+        return Hub.TraitPolicy.match(rolledTraitId, traitTargetNames(), MatchBaseTraitToggle.Value == true)
     end
 
-    local function performSingleInstantTraitRoll()
-        if #traitChampUids == 0 then
-            return false, L("Selecione um Champion.", "Select a champion.")
+    local function performSingleInstantTraitRoll(automatic)
+        if automatic ~= true and AutoTraitToggle and AutoTraitToggle.Value then
+            return nil, L('Pause Auto Trait before using Instant Roll.', 'Pause Auto Trait before using Instant Roll.')
         end
-        return Hub.withActionLock("trait", function(stillCurrent)
-            traitChampCursor = (traitChampCursor % #traitChampUids) + 1
-            local uid = traitChampUids[traitChampCursor]
-            local slot = tostring(selectedTraitSlot)
-            if not isKnownTraitChampion(uid) then
-                return false, L("O Champion não está mais no inventário.", "The champion is no longer in the inventory.")
+        if #traitChampUids == 0 then return false, L('Selecione um Champion.', 'Select a champion.') end
+        return Hub.withActionLock('trait', function(stillCurrent)
+            local snapshot, unavailable = Hub.readNativeTraitSnapshot()
+            if not snapshot then return false, unavailable end
+            local binding = snapshot.binding
+            local function current()return stillCurrent() and Hub.traitBindingCurrent(binding)end
+            if not current() then return nil end
+            local slot, pool = tostring(selectedTraitSlot), selectedTraitPool
+            local targets, unknown = Hub.TraitPolicy.targets(binding.defs, traitTargetNames(), MatchBaseTraitToggle.Value == true)
+            traitRuntimeState.targetNote = #unknown > 0 and ('Unknown trait IDs: ' .. table.concat(unknown, ', ')) or nil
+            local receipts = traitRuntimeState.receipts or {}
+            traitRuntimeState.receipts = receipts
+            if automatic then
+                for _, uid in ipairs(traitChampUids) do
+                    local unit = snapshot.champions[uid]
+                    local held = type(unit) == 'table' and type(unit.traits) == 'table' and unit.traits[slot]
+                    local receipt = receipts[uid] and receipts[uid][slot]
+                    if unit and receipt and receipt.binding == binding and receipt.uid == uid and receipt.slot == slot then
+                        if held == receipt.traitId then receipt.observed = true
+                        elseif not receipt.observed and held == receipt.before then held = receipt.traitId
+                        elseif not receipt.observed then
+                            return false, 'Native trait replication is still ambiguous. Auto Trait paused to preserve the acknowledged result.'
+                        else receipts[uid][slot] = nil end
+                    end
+                    if held and targets[held] then
+                        selectedChampUidForTrait = uid
+                        return true, held
+                    end
+                end
             end
-            if slot ~= "1" and slot ~= "2" then
-                return false, L("Selecione um slot de Trait.", "Select a trait slot.")
+            local state, reason
+            for _ = 1, #traitChampUids do
+                traitChampCursor = (traitChampCursor % #traitChampUids) + 1
+                local uid = traitChampUids[traitChampCursor]
+                state, reason = Hub.TraitPolicy.prepare(snapshot, uid, slot, pool, targets, automatic == true)
+                if state then break end
             end
+            if not state then return false, reason end
+            local uid = state.uid
+            selectedChampUidForTrait = uid
             local rerollRemote = getNetworkRemote(Config.Remotes.RerollChampionTrait)
-            if not rerollRemote or not rerollRemote:IsA("RemoteFunction") then
-                return false, L("Remote RerollChampionTrait não encontrado.", "RerollChampionTrait remote not found.")
+            if not rerollRemote or not rerollRemote:IsA('RemoteFunction') then
+                return false, L('Remote RerollChampionTrait nao encontrado.', 'RerollChampionTrait remote not found.')
             end
-            if not stillCurrent() then return nil end
-            updateTraitStatusParagraph(L("Aguardando a resposta do giro.", "Waiting for the trait roll response."))
-            local ok, res = pcall(rerollRemote.InvokeServer, rerollRemote, uid, slot)
-            local current = stillCurrent()
-            if current and Hub.observeGameplayOperation then pcall(Hub.observeGameplayOperation,"trait",ok,res) end
-            local success = ok and type(res) == "table" and res.success == true
-            local hasTrait = success and type(res.traitId) == "string" and res.traitId ~= ""
-            local stillOwned = Runtime.alive and isKnownTraitChampion(uid)
-            if hasTrait and stillOwned then
+            if not current() then return nil end
+            updateTraitStatusParagraph(L('Aguardando a resposta do giro.', 'Waiting for the trait roll response.'))
+            local ok, res = pcall(rerollRemote.InvokeServer, rerollRemote, uid, slot, pool)
+            local success, result = Hub.TraitPolicy.result(ok, res, binding.defs, state)
+            local owned = Runtime.alive and isKnownTraitChampion(uid)
+            if success and owned then
                 liveStoreState.championTraits[uid] = liveStoreState.championTraits[uid] or {}
-                liveStoreState.championTraits[uid][slot] = res.traitId
+                liveStoreState.championTraits[uid][slot] = result
+                receipts[uid] = receipts[uid] or {}
+                receipts[uid][slot] = { binding = binding, uid = uid, slot = slot, before = state.unit.traits[slot], traitId = result }
             end
-            if not current then return nil end
-            if not stillOwned then
-                return false, L("O Champion não está mais no inventário.", "The champion is no longer in the inventory.")
-            end
-
-            local uiInt = getNetworkRemote(Config.Remotes.UIInteracted)
-            if uiInt and uiInt:IsA("RemoteEvent") and stillCurrent() then
-                pcall(uiInt.FireServer, uiInt)
-            end
-            if not stillCurrent() then return nil end
-
+            if not current() then return nil end
+            if not owned then return false, L('O Champion nao esta mais no inventario.', 'The champion is no longer in the inventory.') end
+            if Hub.observeGameplayOperation then pcall(Hub.observeGameplayOperation, 'trait', ok, res) end
             traitRuntimeState.lastRollSuccess = success
-            if hasTrait then
-                traitRuntimeState.lastRolledTrait = res.traitId
-                traitRuntimeState.sessionRolls = traitRuntimeState.sessionRolls + 1
+            if not success then
+                if not ok then Hub.reportError('trait', res) end
+                return false, result
             end
-            if success then
-                return true, res.traitId or "?"
-            elseif ok and type(res) == "table" then
-                return false, tostring(res.reason or res.error or res.message or L("Servidor recusou o giro (sem tokens?)", "Server rejected roll (out of tokens?)"))
-            elseif not ok then
-                Hub.reportError("trait", res)
-            end
-            return false, L("O giro não retornou um resultado válido.", "The roll did not return a valid result.")
+            traitRuntimeState.lastChampUid, traitRuntimeState.lastSlot = uid, slot
+            traitRuntimeState.lastRolledTrait = result
+            traitRuntimeState.sessionRolls += 1
+            return true, result
         end)
     end
 
@@ -14197,7 +14365,7 @@ local function buildTraitTab()
         end
     })
 
-    local AutoTraitToggle = addHubControl(Tabs.Trait, "AddToggle", "AutoTraitRoll", {
+    AutoTraitToggle = addHubControl(Tabs.Trait, "AddToggle", "AutoTraitRoll", {
         Title = T("Auto Trait + Auto Stop", "Auto Trait + Auto Stop"),
         Description = T("Gira continuamente em alta velocidade até sair uma das Traits desejadas.", "Rolls continuously at high speed until one of your desired Traits is obtained."),
         Default = false
@@ -14207,7 +14375,7 @@ local function buildTraitTab()
     pauseAutoTrait = function(note)
         if Runtime.alive and AutoTraitToggle.Value then
             AutoTraitToggle:SetValue(false)
-            updateTraitStatusParagraph(note)
+            updateTraitStatusParagraph(note, true)
             return true
         end
     end
@@ -14240,18 +14408,7 @@ local function buildTraitTab()
         traitRuntimeState.autoRolling = true
         task.spawn(function()
             while active() do
-                if type(liveStoreState.traitTokens) == "number" and liveStoreState.traitTokens <= 0 then
-                    updateTraitStatusParagraph(L("Parado: sem trait_tokens.", "Stopped: out of trait_tokens."))
-                    Fluent:Notify({
-                        Title = L("Auto Trait Parado", "Auto Trait Stopped"),
-                        Content = L("Seus trait_tokens acabaram!", "You ran out of trait_tokens!"),
-                        Duration = 5
-                    })
-                    pauseAutoTrait(L("Parado: sem trait_tokens.", "Stopped: out of trait_tokens."))
-                    break
-                end
-
-                local ok, info = performSingleInstantTraitRoll()
+                local ok, info = performSingleInstantTraitRoll(true)
                 if not active() then return end
                 if ok == false then
                     Fluent:Notify({
@@ -14278,7 +14435,7 @@ local function buildTraitTab()
                     break
                 end
 
-                task.wait(Config.Traits.RollDelay)
+                task.wait(FastTraitToggle.Value == true and 0 or Config.Traits.RollDelay)
             end
         end)
     end)
