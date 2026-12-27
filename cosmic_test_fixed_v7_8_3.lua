@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Trait Pools and Fast Reroll fix6. Run the complete bundle.
+-- Cosmic Hub v7.8.16 Continuous Trait and Summon Pacing fix7. Run the complete bundle.
 -- BEGIN COSMIC PRESENTS FIX3 UPGRADE
 do
     if game.GameId ~= 10778033190 then return end
@@ -170,7 +170,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_traits_fix6_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_continuous_fix7_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -3699,6 +3699,55 @@ Hub.buildBossCatalog = function()
     end)
     return list
 end
+
+-- BEGIN SERIAL PACING
+Hub.SerialPacing=(function()
+ local P={}
+ function P.isThrottle(ok,res)
+  if ok~=true or type(res)~='table'or res.success~=false or res.traitId~=nil or res.results~=nil then return false end
+  local found=false
+  for _,key in ipairs({'reason','error','message'})do
+   local value=res[key]
+   if value~=nil then if value~='Slow down'then return false end;found=true end
+  end
+  return found
+ end
+ local function floor(value)
+  if type(value)~='number'or value~=value or value==math.huge or value==-math.huge then return .1 end
+  return math.clamp(value,0,5)
+ end
+ function P.new()
+  local state={learned=0,consecutive=0}
+  function state:delay(minimum,adaptive)
+   minimum=floor(minimum)
+   return adaptive==true and math.max(minimum,self.learned)or minimum
+  end
+  function state:throttle(minimum)
+   self.consecutive=0
+   self.learned=math.min(5,math.max(.9,floor(minimum),self.learned*1.5))
+   return self.learned
+  end
+  function state:success()
+   self.consecutive+=1
+   if self.consecutive>=20 then self.consecutive=0;self.learned=math.max(0,self.learned-.025)end
+  end
+  return state
+ end
+ function P.wait(seconds,current,waiter,minimum)
+  local initial,elapsedTotal=floor(seconds),0
+  while current()do
+   local required=minimum and math.max(initial,floor(minimum()))or initial
+   local remaining=required-elapsedTotal
+   if remaining<=0 then break end
+   local slice=math.min(.1,remaining)
+   local elapsed=waiter(slice)
+   elapsedTotal+=type(elapsed)=='number'and elapsed==elapsed and math.max(slice,elapsed)or slice
+  end
+  return current()
+ end
+ return P
+end)()
+-- END SERIAL PACING
 
 -- BEGIN NATIVE TRAIT POLICY
 Hub.TraitPolicy=(function()
@@ -10257,7 +10306,7 @@ Hub.describeSummonFailure=function(entry)
     return message
 end
 -- END v7.8.4 SUMMON DIAGNOSTICS GLUE
-local function performBannerSummon(bannerEntry, exactCount, boosterMode, stillCurrent)
+local function performBannerSummon(bannerEntry, exactCount, boosterMode, stillCurrent, automatic)
     if not bannerEntry or type(bannerEntry.Id) ~= "string" then
         return false, L("Selecione um mundo/banner válido.", "Select a valid world/banner.")
     end
@@ -10303,6 +10352,7 @@ local function performBannerSummon(bannerEntry, exactCount, boosterMode, stillCu
     if not stillCurrent() then return nil end
     if Hub.observeGameplayOperation then pcall(Hub.observeGameplayOperation,"summon",ok,res) end
 
+    if automatic == true and Hub.SerialPacing.isThrottle(ok, res) then return nil, { kind = 'throttle' } end
     if summonRuntimeState.skipCutsceneActive then
         task.defer(function()
             if stillCurrent() then dismissActiveSummonCutscene() end
@@ -11395,7 +11445,7 @@ Hub.settingsActivationReady = function(id)
             and Hub.getSelectedTowerKind and Hub.getSelectedTowerKind() ~= nil
     end
     if id == "AutoTraitRoll" then return not Hub.pendingSettingsControls.TraitChampSelect and not Hub.pendingSettingsControls.TargetTraitsSelect and not Hub.pendingSettingsControls.TraitPoolSelect and not Hub.pendingSettingsControls.FastTraitReroll end
-    if id == "AutoSummonContinuousToggle" then return not Hub.pendingSettingsControls.SummonWorldBannerSelect end
+    if id == "AutoSummonContinuousToggle" then return not Hub.pendingSettingsControls.SummonWorldBannerSelect and not Hub.pendingSettingsControls.AdaptiveSummonPacing end
     if id == "AutoBuyMerchants" then return not Hub.pendingSettingsControls.MerchantSelect and not Hub.pendingSettingsControls.MerchantOfferSelect end
     if id == "AutoRaidMain" then
         return not Hub.pendingSettingsControls.RaidLimitDowntimeFarm
@@ -14230,17 +14280,17 @@ local function buildTraitTab()
 
     local FastTraitToggle = addHubControl(Tabs.Trait, "AddToggle", "FastTraitReroll", {
         Title = T("Giro Rapido", "Fast Reroll"), Default = true,
-        Description = T("Aguarda cada resposta do servidor sem o atraso extra. OFF usa o slider.", "Waits for each server reply without extra delay. OFF uses the delay slider."),
+        Description = T("Adapta acima do slider apos Slow down. OFF usa atraso fixo.", "Adapts above the delay slider after Slow down. OFF uses a fixed delay."),
     })
 
     addHubControl(Tabs.Trait, "AddSlider", "TraitRollDelayMs", {
         Title = T("Delay Entre Giros (ms)", "Delay Between Rolls (ms)"),
         Default = 80,
         Min = 20,
-        Max = 600,
+        Max = 5000,
         Rounding = 0,
         Callback = function(value)
-            Config.Traits.RollDelay = math.max(0.02, (tonumber(value) or 80) / 1000)
+            Config.Traits.RollDelay = math.clamp((tonumber(value) or 80) / 1000, 0.02, 5)
         end
     })
 
@@ -14292,10 +14342,11 @@ local function buildTraitTab()
                     local held = type(unit) == 'table' and type(unit.traits) == 'table' and unit.traits[slot]
                     local receipt = receipts[uid] and receipts[uid][slot]
                     if unit and receipt and receipt.binding == binding and receipt.uid == uid and receipt.slot == slot then
+                        if not receipt.observed and targets[receipt.traitId] and held ~= receipt.traitId then selectedChampUidForTrait = uid; return true, receipt.traitId end
                         if held == receipt.traitId then receipt.observed = true
                         elseif not receipt.observed and held == receipt.before then held = receipt.traitId
                         elseif not receipt.observed then
-                            return false, 'Native trait replication is still ambiguous. Auto Trait paused to preserve the acknowledged result.'
+                            return nil, { kind = 'replication' }
                         else receipts[uid][slot] = nil end
                     end
                     if held and targets[held] then
@@ -14332,6 +14383,9 @@ local function buildTraitTab()
             if not current() then return nil end
             if not owned then return false, L('O Champion nao esta mais no inventario.', 'The champion is no longer in the inventory.') end
             if Hub.observeGameplayOperation then pcall(Hub.observeGameplayOperation, 'trait', ok, res) end
+            if automatic == true and Hub.SerialPacing.isThrottle(ok, res) then
+                return nil, { kind = 'throttle' }
+            end
             traitRuntimeState.lastRollSuccess = success
             if not success then
                 if not ok then Hub.reportError('trait', res) end
@@ -14406,36 +14460,37 @@ local function buildTraitTab()
         if not active() then return end
 
         traitRuntimeState.autoRolling = true
+        local pace = Hub.SerialPacing.new()
         task.spawn(function()
             while active() do
                 local ok, info = performSingleInstantTraitRoll(true)
                 if not active() then return end
-                if ok == false then
-                    Fluent:Notify({
-                        Title = L("Auto Trait Interrompido", "Auto Trait Interrupted"),
-                        Content = tostring(info),
-                        Duration = 5
-                    })
-                    pauseAutoTrait(L("Parado: ", "Stopped: ") .. tostring(info))
+                local delay = pace:delay(Config.Traits.RollDelay, FastTraitToggle.Value == true)
+                if ok == nil and type(info) == 'table' and info.kind == 'throttle' then
+                    delay = pace:throttle(Config.Traits.RollDelay)
+                    updateTraitStatusParagraph(string.format('Cooling down %.0f ms after Slow down; Auto Trait remains ON.', delay * 1000), true)
+                elseif ok == nil and type(info) == 'table' and info.kind == 'replication' then
+                    delay = math.max(.1, delay)
+                    updateTraitStatusParagraph('Waiting for native trait replication; Auto Trait remains ON.', true)
+                elseif ok == false then
+                    Fluent:Notify({Title = L('Auto Trait Interrompido', 'Auto Trait Interrupted'), Content = tostring(info), Duration = 5})
+                    pauseAutoTrait(L('Parado: ', 'Stopped: ') .. tostring(info))
                     break
+                else
+                    if ok then
+                        pace:success()
+                        updateTraitStatusParagraph(L('Ultimo giro: ', 'Last roll: ') .. tostring(info))
+                        if isRolledTraitMatched(info) then
+                            Fluent:Notify({Title = L('Trait Encontrada!', 'Trait Found!'), Content = L('Auto Stop: ', 'Auto Stop: ') .. tostring(info), Duration = 7})
+                            pauseAutoTrait(L('AUTO STOP! Trait encontrada: ', 'AUTO STOP! Trait found: ') .. tostring(info))
+                            break
+                        end
+                        delay = pace:delay(Config.Traits.RollDelay, FastTraitToggle.Value == true)
+                    elseif info then updateTraitStatusParagraph(tostring(info)) end
                 end
-
-                if ok then
-                    updateTraitStatusParagraph(L("Último giro: ", "Last roll: ") .. tostring(info))
-                elseif info then
-                    updateTraitStatusParagraph(info)
-                end
-                if ok and isRolledTraitMatched(info) then
-                    Fluent:Notify({
-                        Title = L("Trait Encontrada!", "Trait Found!"),
-                        Content = L("Auto Stop ativado com sucesso: ", "Auto Stop triggered: ") .. tostring(info),
-                        Duration = 7
-                    })
-                    pauseAutoTrait(L("AUTO STOP! Trait encontrada: ", "AUTO STOP! Trait found: ") .. tostring(info))
-                    break
-                end
-
-                task.wait(FastTraitToggle.Value == true and 0 or Config.Traits.RollDelay)
+                if not Hub.SerialPacing.wait(delay, active, task.wait, function()
+                    return pace:delay(Config.Traits.RollDelay, FastTraitToggle.Value == true)
+                end) then return end
             end
         end)
     end)
@@ -15282,11 +15337,11 @@ local function buildSummonsTab()
         return boosterKeys[boosterCursor]
     end
 
-    local function pullSelectedBanner(quantity)
+    local function pullSelectedBanner(quantity, automatic)
         return Hub.withActionLock("summon", function(stillCurrent)
             local banner = currentBanner()
             if not banner then return nil,L("Aguardando o banner selecionado ficar disponível.","Waiting for the selected banner to become available.") end
-            return performBannerSummon(banner, quantity, getSelectedBoosterMode(), stillCurrent)
+            return performBannerSummon(banner, quantity, getSelectedBoosterMode(), stillCurrent, automatic)
         end)
     end
 
@@ -15306,15 +15361,18 @@ local function buildSummonsTab()
 
     summonRuntimeState.skipCutsceneActive = true
 
+    UI.AdaptiveSummonPacingToggle = addHubControl(Tabs.Summons, 'AddToggle', 'AdaptiveSummonPacing', {
+        Title = T('Ritmo Adaptativo', 'Adaptive Summon Pacing'), Default = true,
+    })
     addHubControl(Tabs.Summons, "AddSlider", "SummonPullDelayMs", {
         Title = T("Delay Entre Giros (ms)", "Delay Between Pulls (ms)"),
         Description = T("Mínimo 100ms. Vale para o auto summon.", "Minimum 100ms. Applies to auto summon."),
         Default = 400,
         Min = 100,
-        Max = 1500,
+        Max = 5000,
         Rounding = 0,
         Callback = function(value)
-            Config.SummonDelay = math.max(0.1, (tonumber(value) or 400) / 1000)
+            Config.SummonDelay = math.clamp((tonumber(value) or 400) / 1000, 0.1, 5)
         end
     })
 
@@ -15457,21 +15515,28 @@ local function buildSummonsTab()
         end
         pauseWithoutBanner()
         if not active() then return end
+        local pace = Hub.SerialPacing.new()
         task.spawn(function()
             while active() do
-                local ok, summary = pullSelectedBanner(autoSummonQty)
+                local ok, summary = pullSelectedBanner(autoSummonQty, true)
                 if not active() then return end
-                if summary then setParagraphText(UI.summonResultParagraph, tostring(summary)) end
-                if ok == false then
-                    Fluent:Notify({
-                        Title = L("Auto Invocar Parado", "Auto Summon Stopped"),
-                        Content = tostring(summary),
-                        Duration = 5
-                    })
+                local adaptive = UI.AdaptiveSummonPacingToggle.Value == true
+                local delay = pace:delay(Config.SummonDelay, adaptive)
+                if ok == nil and type(summary) == 'table' and summary.kind == 'throttle' then
+                    delay = pace:throttle(Config.SummonDelay)
+                    setParagraphText(UI.summonResultParagraph, string.format('Cooling down %.0f ms after Slow down; Auto Summon remains ON.', delay * 1000))
+                elseif ok == false then
+                    if summary then setParagraphText(UI.summonResultParagraph, tostring(summary)) end
+                    Fluent:Notify({Title = L('Auto Invocar Parado', 'Auto Summon Stopped'), Content = tostring(summary), Duration = 5})
                     UI.AutoSummonToggle:SetValue(false)
                     break
+                else
+                    if summary then setParagraphText(UI.summonResultParagraph, tostring(summary)) end
+                    if ok then pace:success();delay = pace:delay(Config.SummonDelay, adaptive) end
                 end
-                task.wait(Config.SummonDelay)
+                if not Hub.SerialPacing.wait(delay, active, task.wait, function()
+                    return pace:delay(Config.SummonDelay, UI.AdaptiveSummonPacingToggle.Value == true)
+                end) then return end
             end
         end)
     end)
