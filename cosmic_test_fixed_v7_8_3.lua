@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Continuous Trait and Summon Pacing fix7. Run the complete bundle.
+-- Cosmic Hub v7.8.16 Fast Trait Reroll Restore fix8. Run the complete bundle.
 -- BEGIN COSMIC PRESENTS FIX3 UPGRADE
 do
     if game.GameId ~= 10778033190 then return end
@@ -170,7 +170,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_continuous_fix7_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_fast_restore_fix8_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -14280,7 +14280,7 @@ local function buildTraitTab()
 
     local FastTraitToggle = addHubControl(Tabs.Trait, "AddToggle", "FastTraitReroll", {
         Title = T("Giro Rapido", "Fast Reroll"), Default = true,
-        Description = T("Adapta acima do slider apos Slow down. OFF usa atraso fixo.", "Adapts above the delay slider after Slow down. OFF uses a fixed delay."),
+        Description = T("ON gira sem atraso extra; Slow down ainda aguarda. OFF usa o slider.", "ON rolls without added delay; Slow down still waits. OFF uses the delay slider."),
     })
 
     addHubControl(Tabs.Trait, "AddSlider", "TraitRollDelayMs", {
@@ -14461,13 +14461,16 @@ local function buildTraitTab()
 
         traitRuntimeState.autoRolling = true
         local pace = Hub.SerialPacing.new()
+        local function selectedDelay()
+            return FastTraitToggle.Value == true and 0 or Config.Traits.RollDelay
+        end
         task.spawn(function()
             while active() do
                 local ok, info = performSingleInstantTraitRoll(true)
                 if not active() then return end
-                local delay = pace:delay(Config.Traits.RollDelay, FastTraitToggle.Value == true)
+                local delay = selectedDelay()
                 if ok == nil and type(info) == 'table' and info.kind == 'throttle' then
-                    delay = pace:throttle(Config.Traits.RollDelay)
+                    delay = pace:throttle(selectedDelay())
                     updateTraitStatusParagraph(string.format('Cooling down %.0f ms after Slow down; Auto Trait remains ON.', delay * 1000), true)
                 elseif ok == nil and type(info) == 'table' and info.kind == 'replication' then
                     delay = math.max(.1, delay)
@@ -14485,12 +14488,14 @@ local function buildTraitTab()
                             pauseAutoTrait(L('AUTO STOP! Trait encontrada: ', 'AUTO STOP! Trait found: ') .. tostring(info))
                             break
                         end
-                        delay = pace:delay(Config.Traits.RollDelay, FastTraitToggle.Value == true)
+                        delay = selectedDelay()
                     elseif info then updateTraitStatusParagraph(tostring(info)) end
                 end
-                if not Hub.SerialPacing.wait(delay, active, task.wait, function()
-                    return pace:delay(Config.Traits.RollDelay, FastTraitToggle.Value == true)
-                end) then return end
+                if delay <= 0 then
+                    task.wait(0)
+                    if not active() then return end
+                end
+                if not Hub.SerialPacing.wait(delay, active, task.wait, selectedDelay) then return end
             end
         end)
     end)
