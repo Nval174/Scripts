@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Fast Trait Reroll Restore fix8. Run the complete bundle.
+-- Cosmic Hub v7.8.16 Raid Reliability and Boon Cards fix9. Run the complete bundle.
 -- BEGIN COSMIC PRESENTS FIX3 UPGRADE
 do
     if game.GameId ~= 10778033190 then return end
@@ -170,7 +170,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_fast_restore_fix8_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_raid_boon_fix9_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -5839,6 +5839,481 @@ end
 -- END v7.6 NATIVE RAID ALLOWANCE
 
 -- Only inspect the entries of a recognized collection, never crawl records.
+-- Shared visual-only boon editor. Adapters own native IDs, selection and persistence.
+do
+    local inputService = game:GetService("UserInputService")
+    local runService = game:GetService("RunService")
+    local tweenService = game:GetService("TweenService")
+    local rowHeight, rowGap, headerHeight, maxListHeight = 42, 6, 44, 248
+
+    Hub.createBoonCardEditor = function(parentFrame, options)
+        local surface, cardColor, accent, foreground, muted
+        local function readPalette()
+            local palette = (type(options.palette) == "function" and options.palette() or options.palette) or options.theme or {}
+            surface = palette.background or palette.surface or Color3.fromRGB(30, 29, 37)
+            foreground = palette.text or Color3.fromRGB(244, 240, 255)
+            muted = palette.subtext or palette.muted or Color3.fromRGB(197, 187, 216)
+            accent = palette.accent or Color3.fromRGB(185, 143, 255)
+            cardColor = palette.card or Color3.fromRGB(
+                (surface.R * .94 + foreground.R * .06) * 255,
+                (surface.G * .94 + foreground.G * .06) * 255,
+                (surface.B * .94 + foreground.B * .06) * 255)
+        end
+        readPalette()
+        local connections, rowConnections, dragConnections, rows = {}, {}, {}, {}
+        local tweens = {}
+        local destroyed, destroyingRoot, expanded, drag = false, false, false, nil
+        local data = {ids = {}, selected = {}, labels = {}}
+        local controller, cleanup = {}, nil
+
+        local function make(class, name, parent, props)
+            local node = Instance.new(class)
+            node.Name = name
+            for key, value in pairs(props or {}) do node[key] = value end
+            node.Parent = parent
+            return node
+        end
+        local function round(node, radius)
+            make("UICorner", "Corner", node, {CornerRadius = UDim.new(0, radius)})
+        end
+        local function watch(signal, callback, bucket)
+            local connection = Runtime.connect(signal, callback, true)
+            if connection then table.insert(bucket or connections, connection) end
+            return connection
+        end
+        local function disconnect(bucket)
+            for _, connection in ipairs(bucket) do Runtime.disconnect(connection) end
+            table.clear(bucket)
+        end
+        local root = make("Frame", "BoonCardEditor", parentFrame, {
+            BackgroundColor3 = surface, BorderSizePixel = 0,
+            Size = UDim2.new(1, 0, 0, headerHeight), ClipsDescendants = true,
+        })
+        round(root, 8)
+        controller.Root = root
+        local header = make("TextButton", "Header", root, {
+            BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, headerHeight),
+            Text = "", AutoButtonColor = false, Selectable = true,
+        })
+        local title = make("TextLabel", "Title", header, {
+            BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 0),
+            Size = UDim2.new(1, -46, 1, 0), Font = Enum.Font.GothamMedium,
+            TextSize = 13, TextColor3 = foreground, TextXAlignment = Enum.TextXAlignment.Left,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+        })
+        local chevron = make("Frame", "Chevron", header, {
+            BackgroundTransparency = 1, Position = UDim2.new(1, -27, .5, -5), Size = UDim2.fromOffset(10, 10),
+        })
+        for index, rotation in ipairs({45, -45}) do
+            make("Frame", "Stroke" .. index, chevron, {
+                BackgroundColor3 = muted, BorderSizePixel = 0, Rotation = rotation,
+                Position = UDim2.fromOffset((index - 1) * 4, 4), Size = UDim2.fromOffset(7, 2),
+            })
+        end
+        local list = make("ScrollingFrame", "List", root, {
+            BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false,
+            Position = UDim2.fromOffset(4, headerHeight), Size = UDim2.new(1, -8, 0, 0),
+            CanvasSize = UDim2.fromOffset(0, 0), CanvasPosition = Vector2.new(0, 0),
+            ScrollBarThickness = 4, ScrollBarImageColor3 = muted, ScrollingDirection = Enum.ScrollingDirection.Y,
+            Active = true, ClipsDescendants = true,
+        })
+        local empty = make("TextLabel", "Empty", list, {
+            BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -24, 0, rowHeight),
+            Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = muted,
+            Text = options.emptyText or "No boons available", TextTruncate = Enum.TextTruncate.AtEnd,
+        })
+        local insertion = make("Frame", "Insertion", root, {
+            BackgroundColor3 = accent, BorderSizePixel = 0, Size = UDim2.new(1, -24, 0, 2),
+            Position = UDim2.fromOffset(12, headerHeight), Visible = false, ZIndex = 8,
+        })
+        local placeholder = make("Frame", "Placeholder", list, {
+            BackgroundColor3 = accent, BackgroundTransparency = .86, BorderSizePixel = 0,
+            Size = UDim2.new(1, -14, 0, rowHeight), Position = UDim2.fromOffset(4, 4), Visible = false, ZIndex = 2,
+        })
+        round(placeholder, 6)
+        make("UIStroke", "Border", placeholder, {Color = accent, Thickness = 1, Transparency = .35})
+
+        local function usable()
+            if destroyed or not Runtime.alive or not root.Parent then return false end
+            if options.isCurrent and not options.isCurrent() then return false end
+            local ancestor = root
+            while ancestor do
+                if ancestor:IsA("GuiObject") and not ancestor.Visible then return false end
+                if ancestor:IsA("ScreenGui") and not ancestor.Enabled then return false end
+                ancestor = ancestor.Parent
+            end
+            return true
+        end
+        local function snapshot()
+            local raw = options.snapshot() or {}
+            local nextData = {ids = {}, selected = {}, labels = {}}
+            local seen = {}
+            for _, id in ipairs(raw.ids or {}) do
+                if id ~= nil and not seen[id] then
+                    seen[id] = true
+                    table.insert(nextData.ids, id)
+                    nextData.selected[id] = raw.selected and raw.selected[id] == true or false
+                    nextData.labels[id] = tostring(raw.labels and raw.labels[id] or id)
+                end
+            end
+            return nextData
+        end
+        local function same(a, b)
+            if #a.ids ~= #b.ids then return false end
+            for index, id in ipairs(a.ids) do
+                if b.ids[index] ~= id or a.selected[id] ~= b.selected[id] or a.labels[id] ~= b.labels[id] then return false end
+            end
+            return true
+        end
+        local function slotY(index) return 4 + (index - 1) * (rowHeight + rowGap) end
+        local function stopTweens()
+            for _, tween in pairs(tweens) do pcall(function() tween:Cancel() end) end
+            table.clear(tweens)
+        end
+        local function arrange(order, animate)
+            local priority = 0
+            for index, id in ipairs(order) do
+                local row = rows[id]
+                if data.selected[id] then priority += 1 end
+                if row and row.Parent then
+                    row:FindFirstChild("Priority").Text = data.selected[id] and tostring(priority) or ""
+                    if not drag or id ~= drag.id then
+                        local y = slotY(index)
+                        if not animate then row.Position = UDim2.fromOffset(4, y)
+                        elseif drag.positions[id] ~= y then
+                            if tweens[id] then tweens[id]:Cancel() end
+                            local tween = tweenService:Create(row, TweenInfo.new(.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+                                {Position = UDim2.fromOffset(4, y)})
+                            tweens[id] = tween
+                            tween:Play()
+                        end
+                        if drag then drag.positions[id] = y end
+                    end
+                end
+            end
+        end
+        local function cancelDrag()
+            local old = drag
+            drag = nil
+            insertion.Visible, placeholder.Visible = false, false
+            disconnect(dragConnections)
+            stopTweens()
+            if old then
+                local scrollY = list.CanvasPosition.Y - old.viewport.shift
+                list.Position, list.Size = old.viewport.position, old.viewport.size
+                list.CanvasPosition = Vector2.new(0, math.clamp(scrollY, 0,
+                    math.max(0, list.CanvasSize.Y.Offset - list.Size.Y.Offset)))
+                for _, state in ipairs(old.scrollers) do
+                    pcall(function() state.node.ScrollingEnabled = state.enabled end)
+                end
+                for _, state in ipairs(old.elevations) do
+                    pcall(function() state.node.ZIndex = state.z end)
+                end
+                if old.row.Parent then
+                    old.row.BackgroundColor3 = cardColor
+                    old.row:FindFirstChild("DragOutline").Enabled = false
+                    old.row:FindFirstChild("DragSlot").Visible = false
+                    old.row:FindFirstChild("MoveUp").Visible, old.row:FindFirstChild("MoveDown").Visible = true, true
+                end
+                arrange(data.ids, false)
+            end
+        end
+        local function validDrag()
+            if not drag then return false end
+            if not expanded or not usable() or not same(data, snapshot()) then cancelDrag(); return false end
+            return true
+        end
+        local function visibleBounds()
+            local pos, size = list.AbsolutePosition, list.AbsoluteSize
+            local left, top, right, bottom = pos.X, pos.Y, pos.X + size.X, pos.Y + size.Y
+            local ancestor = list.Parent
+            while ancestor do
+                if ancestor:IsA("GuiObject") and ancestor.ClipsDescendants then
+                    local p, s = ancestor.AbsolutePosition, ancestor.AbsoluteSize
+                    left, top = math.max(left, p.X), math.max(top, p.Y)
+                    right, bottom = math.min(right, p.X + s.X), math.min(bottom, p.Y + s.Y)
+                end
+                ancestor = ancestor.Parent
+            end
+            return left, top, right, bottom
+        end
+        local function inside(x, y)
+            local left, top, right, bottom = visibleBounds()
+            return x >= left and x <= right and y >= top and y <= bottom
+        end
+        local function scale()
+            return root.Size.Y.Offset > 0 and math.max(.01, root.AbsoluteSize.Y / root.Size.Y.Offset) or 1
+        end
+        -- InputObject.Position and AbsolutePosition share CoreUISafeInsets coordinates.
+        -- Compare rendered bounds directly; convert only the insertion overlay back to local units.
+        local function updateTarget()
+            if not drag then return end
+            local d = drag
+            local z = scale()
+            local viewY = list.CanvasPosition.Y
+            local _, visibleTop, _, visibleBottom = visibleBounds()
+            local localY = (d.y - list.AbsolutePosition.Y) / z + viewY - d.grabOffset
+            local minY = viewY + (visibleTop - list.AbsolutePosition.Y) / z + 4
+            local maxY = viewY + (visibleBottom - list.AbsolutePosition.Y) / z - rowHeight - 4
+            d.row.Position = UDim2.fromOffset(4, math.clamp(localY, minY, math.max(minY, maxY)))
+            if not d.moved or not inside(d.x, d.y) then insertion.Visible = false; return end
+            -- Use immutable logical slots, never the siblings' animated positions.
+            local target, remaining = 1, 0
+            for index, id in ipairs(data.ids) do
+                if id ~= d.id then
+                    remaining += 1
+                    local midpoint = list.AbsolutePosition.Y + (slotY(index) - viewY + rowHeight / 2) * z
+                    if d.y >= midpoint then target = remaining + 1 else break end
+                end
+            end
+            target = math.clamp(target, 1, #data.ids)
+            if target ~= d.target or not d.previewed then
+                d.target, d.previewed = target, true
+                local order = {}
+                for _, id in ipairs(data.ids) do if id ~= d.id then table.insert(order, id) end end
+                table.insert(order, target, d.id)
+                arrange(order, true)
+                placeholder.Position, placeholder.Visible = UDim2.fromOffset(4, slotY(target)), true
+                d.row:FindFirstChild("DragSlot").Text = "Slot " .. target
+            end
+            local marker = list.AbsolutePosition.Y + (slotY(target) - viewY - rowGap / 2) * z
+            local top, bottom = visibleTop + 1, math.max(visibleTop + 1, visibleBottom - 2)
+            insertion.Position = UDim2.fromOffset(12, (math.clamp(marker, top, bottom) - root.AbsolutePosition.Y) / z)
+            insertion.Visible = true
+        end
+        local function movePointer(input)
+            if not validDrag() then return end
+            local mouse = drag.input.UserInputType == Enum.UserInputType.MouseButton1
+            if input ~= drag.input and not (mouse and input.UserInputType == Enum.UserInputType.MouseMovement) then return end
+            drag.x, drag.y = input.Position.X, input.Position.Y
+            local dx, dy = drag.x - drag.startX, drag.y - drag.startY
+            if dx * dx + dy * dy >= 36 then drag.moved = true; drag.row.BackgroundColor3 = surface end
+            updateTarget()
+        end
+        local function move(id, target)
+            if not usable() then cancelDrag(); return end
+            if not same(data, snapshot()) then controller:Refresh(); return end
+            local from = table.find(data.ids, id)
+            target = math.clamp(target, 1, #data.ids)
+            if from and from ~= target then options.onMove(id, target) end
+            controller:Refresh()
+        end
+        local function finish(input)
+            if not validDrag() then return end
+            local d = drag
+            if input ~= d.input and not (d.input.UserInputType == Enum.UserInputType.MouseButton1
+                and input.UserInputType == Enum.UserInputType.MouseButton1) then return end
+            if input.UserInputState == Enum.UserInputState.Cancel then cancelDrag(); return end
+            -- Mouse button Position becomes current again on release; touch is the original object.
+            d.x, d.y = input.Position.X, input.Position.Y
+            updateTarget()
+            local target = d.moved and inside(d.x, d.y) and d.target or nil
+            cancelDrag()
+            if target then move(d.id, target) end
+        end
+        local function beginDrag(id, row, input)
+            if drag or not expanded or not usable() then return end
+            if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+            if not same(data, snapshot()) then controller:Refresh(); return end
+            local _, top, _, bottom = visibleBounds()
+            local viewportHeight = (bottom - top) / scale()
+            if viewportHeight <= 0 then return end
+            drag = {id = id, row = row, input = input, startX = input.Position.X, startY = input.Position.Y,
+                x = input.Position.X, y = input.Position.Y, moved = false, target = table.find(data.ids, id),
+                grabOffset = (input.Position.Y - row.AbsolutePosition.Y) / scale(), scrollers = {}, elevations = {}, positions = {}}
+            -- Fit only the drag viewport, preserving content pixels. This gives the
+            -- native canvas valid bounds that can reach both ends while parents are locked.
+            local shift = (top - list.AbsolutePosition.Y) / scale()
+            drag.viewport = {position = list.Position, size = list.Size, shift = shift}
+            local scrollY = list.CanvasPosition.Y + shift
+            list.Position = UDim2.new(list.Position.X.Scale, list.Position.X.Offset,
+                list.Position.Y.Scale, list.Position.Y.Offset + shift)
+            list.Size = UDim2.new(list.Size.X.Scale, list.Size.X.Offset, 0, viewportHeight)
+            list.CanvasPosition = Vector2.new(0, math.clamp(scrollY, 0,
+                math.max(0, list.CanvasSize.Y.Offset - viewportHeight)))
+            for index, otherId in ipairs(data.ids) do drag.positions[otherId] = slotY(index) end
+            local ancestor = list
+            while ancestor do
+                if ancestor:IsA("ScrollingFrame") then
+                    table.insert(drag.scrollers, {node = ancestor, enabled = ancestor.ScrollingEnabled})
+                    ancestor.ScrollingEnabled = false
+                end
+                ancestor = ancestor.Parent
+            end
+            local function elevate(node)
+                if node:IsA("GuiObject") then
+                    table.insert(drag.elevations, {node = node, z = node.ZIndex})
+                    node.ZIndex = node == row and 20 or 21
+                end
+                for _, child in ipairs(node:GetChildren()) do elevate(child) end
+            end
+            elevate(row)
+            row:FindFirstChild("DragOutline").Enabled = true
+            row:FindFirstChild("DragSlot").Visible = true
+            row:FindFirstChild("DragSlot").Text = "Slot " .. drag.target
+            row:FindFirstChild("MoveUp").Visible, row:FindFirstChild("MoveDown").Visible = false, false
+            watch(input.Changed, function()
+                if input.UserInputState == Enum.UserInputState.Cancel then cancelDrag()
+                elseif input.UserInputState == Enum.UserInputState.End then finish(input) end
+            end, dragConnections)
+        end
+        local function button(parent, name, text, x, width)
+            local b = make("TextButton", name, parent, {
+                BackgroundTransparency = 1, Position = UDim2.new(1, x, 0, 7), Size = UDim2.fromOffset(width, 28),
+                Text = text, TextColor3 = muted, Font = Enum.Font.GothamMedium, TextSize = 10,
+                AutoButtonColor = true, Selectable = true,
+            })
+            return b
+        end
+        local function buildRow(id, index, priority)
+            local row = make("Frame", "Boon_" .. tostring(id), list, {
+                BackgroundColor3 = cardColor, BorderSizePixel = 0, ZIndex = 3,
+                Position = UDim2.fromOffset(4, 4 + (index - 1) * (rowHeight + rowGap)),
+                Size = UDim2.new(1, -14, 0, rowHeight),
+            })
+            round(row, 6)
+            make("UIStroke", "DragOutline", row, {Color = accent, Thickness = 1.5, Enabled = false})
+            rows[id] = row
+            local grip = make("TextButton", "Grip", row, {
+                BackgroundTransparency = 1, Position = UDim2.fromOffset(0, 0), Size = UDim2.fromOffset(28, rowHeight),
+                Text = "", AutoButtonColor = false, Selectable = false, Active = true,
+            })
+            for column = 0, 1 do for dot = 0, 2 do
+                local mark = make("Frame", "Dot", grip, {
+                    BackgroundColor3 = muted, BorderSizePixel = 0, Size = UDim2.fromOffset(3, 3),
+                    Position = UDim2.fromOffset(9 + column * 6, 12 + dot * 6),
+                })
+                round(mark, 2)
+            end end
+            local selected = data.selected[id]
+            local check = make("TextButton", "Select", row, {
+                BackgroundTransparency = 1, Position = UDim2.fromOffset(28, 0), Size = UDim2.fromOffset(30, rowHeight),
+                Text = "", Selectable = true, AutoButtonColor = false,
+            })
+            local box = make("Frame", "Box", check, {
+                BackgroundColor3 = selected and accent or surface, BorderSizePixel = 0,
+                Position = UDim2.fromOffset(5, 12), Size = UDim2.fromOffset(18, 18),
+            })
+            round(box, 4)
+            make("UIStroke", "Border", box, {Color = selected and accent or muted, Thickness = 1, Transparency = selected and 0 or .3})
+            if selected then
+                for number, spec in ipairs({{4, 9, 6, 2, 45}, {8, 7, 8, 2, -45}}) do
+                    make("Frame", "Check" .. number, box, {BackgroundColor3 = surface, BorderSizePixel = 0,
+                        Position = UDim2.fromOffset(spec[1], spec[2]), Size = UDim2.fromOffset(spec[3], spec[4]), Rotation = spec[5]})
+                end
+            end
+            make("TextLabel", "Priority", row, {
+                BackgroundTransparency = 1, Position = UDim2.fromOffset(60, 0), Size = UDim2.fromOffset(22, rowHeight),
+                Text = selected and tostring(priority) or "", TextColor3 = accent, Font = Enum.Font.GothamBold, TextSize = 12,
+            })
+            make("TextLabel", "Label", row, {
+                BackgroundTransparency = 1, Position = UDim2.fromOffset(86, 0), Size = UDim2.new(1, -164, 1, 0),
+                Text = data.labels[id], TextColor3 = foreground, Font = Enum.Font.Gotham, TextSize = 12,
+                TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+            })
+            local up = button(row, "MoveUp", "Up", -75, 30)
+            local down = button(row, "MoveDown", "Down", -43, 38)
+            make("TextLabel", "DragSlot", row, {
+                BackgroundTransparency = 1, Position = UDim2.new(1, -75, 0, 7), Size = UDim2.fromOffset(70, 28),
+                Text = "", TextColor3 = accent, Font = Enum.Font.GothamMedium, TextSize = 11, Visible = false,
+            })
+            local function layerContents(node)
+                for _, child in ipairs(node:GetChildren()) do
+                    if child:IsA("GuiObject") then child.ZIndex = 4 end
+                    layerContents(child)
+                end
+            end
+            layerContents(row)
+            up.Active, up.Selectable, up.TextTransparency = index > 1, index > 1, index > 1 and 0 or .65
+            down.Active, down.Selectable, down.TextTransparency = index < #data.ids, index < #data.ids, index < #data.ids and 0 or .65
+            watch(grip.InputBegan, function(input) beginDrag(id, row, input) end, rowConnections)
+            watch(check.Activated, function()
+                cancelDrag()
+                if not usable() then return end
+                if not same(data, snapshot()) then controller:Refresh(); return end
+                options.onToggle(id, not data.selected[id]); controller:Refresh()
+            end, rowConnections)
+            watch(up.Activated, function() cancelDrag(); if index > 1 then move(id, index - 1) end end, rowConnections)
+            watch(down.Activated, function() cancelDrag(); if index < #data.ids then move(id, index + 1) end end, rowConnections)
+        end
+        function controller:SetExpanded(value)
+            if destroyed then return end
+            expanded = value == true
+            if not expanded then cancelDrag() end
+            local contentHeight = math.max(rowHeight + 8, #data.ids * (rowHeight + rowGap) + 2)
+            local visibleHeight = math.min(maxListHeight, contentHeight)
+            list.Visible = expanded
+            list.Size = UDim2.new(1, -8, 0, visibleHeight)
+            list.CanvasSize = UDim2.fromOffset(0, contentHeight)
+            root.Size = UDim2.new(1, 0, 0, headerHeight + (expanded and visibleHeight + 6 or 0))
+            chevron.Rotation = expanded and 180 or 0
+        end
+        function controller:Refresh(force)
+            if destroyed then return end
+            local nextData = snapshot()
+            if drag and not force and usable() and same(data, nextData) then return end
+            cancelDrag()
+            readPalette()
+            root.BackgroundColor3 = surface
+            title.TextColor3, empty.TextColor3 = foreground, muted
+            list.ScrollBarImageColor3, insertion.BackgroundColor3 = muted, accent
+            placeholder.BackgroundColor3, placeholder:FindFirstChild("Border").Color = accent, accent
+            for _, stroke in ipairs(chevron:GetChildren()) do stroke.BackgroundColor3 = muted end
+            disconnect(rowConnections)
+            for _, row in pairs(rows) do row:Destroy() end
+            table.clear(rows)
+            data = nextData
+            local selected = 0
+            for index, id in ipairs(data.ids) do
+                if data.selected[id] then selected += 1 end
+                buildRow(id, index, selected)
+            end
+            local label = type(options.title) == "function" and options.title() or options.title or "Boons"
+            title.Text = tostring(label) .. "  (" .. selected .. "/" .. #data.ids .. ")"
+            empty.Visible = #data.ids == 0
+            self:SetExpanded(expanded)
+            local maxScroll = math.max(0, list.CanvasSize.Y.Offset - list.Size.Y.Offset)
+            list.CanvasPosition = Vector2.new(0, math.clamp(list.CanvasPosition.Y, 0, maxScroll))
+        end
+        function controller:Destroy()
+            if destroyed then return end
+            destroyed = true
+            cancelDrag()
+            disconnect(rowConnections)
+            disconnect(connections)
+            if cleanup then
+                local index = table.find(Runtime.cleanupHandlers, cleanup)
+                if index then table.remove(Runtime.cleanupHandlers, index) end
+            end
+            if not destroyingRoot then root:Destroy() end
+        end
+        watch(header.Activated, function() if usable() then controller:SetExpanded(not expanded) end end)
+        watch(inputService.InputChanged, movePointer)
+        watch(inputService.InputEnded, finish)
+        watch(inputService.WindowFocusReleased, cancelDrag)
+        watch(runService.Heartbeat, function(dt)
+            if not validDrag() or not drag.moved then return end
+            local d = drag
+            local _, top, _, bottom = visibleBounds()
+            if inside(d.x, d.y) then
+                local edge = math.min(32 * scale(), math.max(0, bottom - top) / 3)
+                local velocity = d.y < top + edge and -1 or d.y > bottom - edge and 1 or 0
+                if velocity ~= 0 then
+                    local maxScroll = math.max(0, list.CanvasSize.Y.Offset - list.Size.Y.Offset)
+                    list.CanvasPosition = Vector2.new(0, math.clamp(list.CanvasPosition.Y + velocity * 180 * math.min(dt, .1), 0, maxScroll))
+                end
+            end
+            updateTarget()
+        end)
+        watch(root.Destroying, function() destroyingRoot = true; controller:Destroy() end)
+        cleanup = function() controller:Destroy() end
+        table.insert(Runtime.cleanupHandlers, cleanup)
+        controller:Refresh()
+        return controller
+    end
+end
+
+
 Hub.collectRaidBoonIds = function(collection)
     local ids, seen, keys = {}, {}, {}
     if type(collection) ~= "table" then return ids end
@@ -5875,6 +6350,7 @@ Hub.getRaidBoonPriority = function()
 end
 
 Hub.renderRaidBoonPriority = function()
+    if UI.RaidBoonCardEditor then UI.RaidBoonCardEditor:Refresh() return end
     if not UI.RaidBoonOrderParagraph then return end
     local eligible, lines = {}, {}
     for _, id in ipairs(Hub.getRaidBoonPriority()) do eligible[id] = true end
@@ -6803,11 +7279,15 @@ Hub.raidProgressSnapshot = function()
 end
 
 Hub.raidProgressAdvanced = function(previous, current)
-    if not previous or previous.map ~= current.map or previous.worldEpoch ~= current.worldEpoch
-        or previous.state ~= current.state then return false end
-    if type(previous.arena) ~= "number" or type(current.arena) ~= "number"
-        or type(previous.wave) ~= "number" or type(current.wave) ~= "number" then return false end
-    return current.arena > previous.arena or (current.arena == previous.arena and current.wave > previous.wave)
+    local function whole(value, minimum)
+        return type(value) == "number" and value == value and value < math.huge and value >= minimum and value % 1 == 0
+    end
+    if type(previous) ~= "table" or type(current) ~= "table" or previous.map ~= current.map
+        or previous.worldEpoch ~= current.worldEpoch or previous.state ~= current.state then return false end
+    if not whole(previous.arena, 1) or not whole(current.arena, 1) then return false end
+    if current.arena > previous.arena then return true end
+    return current.arena == previous.arena and whole(previous.wave, 0) and whole(current.wave, 0)
+        and current.wave > previous.wave
 end
 
 -- Positive remaining enemies also occur on defeat or when a boss leaves adds.
@@ -12748,6 +13228,150 @@ UI.defenseReservesParagraph = addHubControl(Tabs.Defense, 'AddParagraph', {
 UI.DefenseBoonsToggle = addHubControl(Tabs.Defense, 'AddToggle', 'DefenseAutoBoons', {
     Title = 'Auto Defense Boons', Default = true,
 })
+-- Existing settings remain authoritative; the editor only presents and edits them.
+do
+    local function editable()
+        return Runtime.alive and not Hub.isInitializingPreferences
+            and not Hub.applyingPreferences and not Hub.restoringAutomaticSettings
+    end
+    local function idsFor(kind)
+        local ids, seen = {}, {}
+        local function append(values)
+            for _, id in ipairs(values or {}) do
+                if type(id) == "string" and id ~= "" and not seen[id] then
+                    seen[id] = true
+                    ids[#ids + 1] = id
+                end
+            end
+        end
+        if kind == "raid" then
+            append(Hub.raidBoonOrder)
+            append(Hub.knownRaidBoonIds)
+        elseif kind == "defense" and Hub.getDefenseBoonOrder then
+            append(Hub.getDefenseBoonOrder())
+        end
+        return ids
+    end
+    local function controlFor(kind)
+        return kind == "raid" and UI.RaidBoonDropdown or kind == "defense" and UI.DefenseBoonDropdown or nil
+    end
+    local function displayName(kind, id)
+        if kind == "defense" then return Hub.defenseBoonNames and Hub.defenseBoonNames[id] or id end
+        return (id:gsub("_", " "):gsub("(%a)([%w]*)", function(first, rest) return first:upper() .. rest end))
+    end
+    Hub.getBoonCardSnapshot = function(kind)
+        local snapshot = { ids = idsFor(kind), selected = {}, labels = {} }
+        local control = controlFor(kind)
+        local values = control and control.Value or {}
+        for _, id in ipairs(snapshot.ids) do
+            local label = displayName(kind, id)
+            snapshot.labels[id] = label
+            local selectedKey = kind == "defense" and label or id
+            snapshot.selected[id] = type(values) == "table" and values[selectedKey] == true or false
+        end
+        return snapshot
+    end
+    Hub.toggleBoonCard = function(kind, id, selected)
+        if not editable() or type(selected) ~= "boolean" or not table.find(idsFor(kind), id) then return false end
+        local control = controlFor(kind)
+        if not control or type(control.SetValue) ~= "function" then return false end
+        local key = kind == "defense" and displayName(kind, id) or id
+        local nextValue = type(control.Value) == "table" and table.clone(control.Value) or {}
+        if (nextValue[key] == true) == selected then return false end
+        nextValue[key] = selected and true or nil
+        control:SetValue(nextValue)
+        return true
+    end
+    Hub.moveBoonCard = function(kind, id, targetIndex)
+        if not editable() or type(targetIndex) ~= "number" or targetIndex ~= targetIndex
+            or targetIndex % 1 ~= 0 then return false end
+        local ids = idsFor(kind)
+        local index = table.find(ids, id)
+        if not index or targetIndex < 1 or targetIndex > #ids or targetIndex == index then return false end
+        table.remove(ids, index)
+        table.insert(ids, targetIndex, id)
+        if kind == "raid" then
+            Hub.raidBoonOrder = ids
+            if Hub.settingsEditedIds then Hub.settingsEditedIds.RaidBoonOrder = true end
+            Hub.syncRaidBoonPreferences()
+        elseif kind == "defense" and UI.DefenseBoonPriority then
+            UI.DefenseBoonPriority:SetValue(table.concat(ids, ", "))
+        else return false end
+        return true
+    end
+
+    -- Fluent dropdowns do not expose their element Frame. Capture the row
+    -- created in the tab container without altering the pinned library.
+    Hub.addBoonUiControl = function(tab, method, idOrConfig, config)
+        local container = tab.Container
+        local before = {}
+        if container then for _, child in ipairs(container:GetChildren()) do before[child] = true end end
+        local control = addHubControl(tab, method, idOrConfig, config)
+        if container and type(control) == "table" then
+            for _, child in ipairs(container:GetChildren()) do
+                if not before[child] and child:IsA("GuiObject") then
+                    control.CosmicBoonFrame = child
+                    break
+                end
+            end
+        end
+        return control
+    end
+    local function controlFrame(control)
+        if type(control) ~= "table" then return nil end
+        local frame = control.Frame or control.CosmicBoonFrame
+        return typeof(frame) == "Instance" and frame:IsA("GuiObject") and frame or nil
+    end
+    Hub.mountBoonCardEditor = function(kind)
+        local prefix = kind == "raid" and "Raid" or kind == "defense" and "Defense" or nil
+        if not prefix or not Hub.createBoonCardEditor then return nil end
+        local editorKey = prefix .. "BoonCardEditor"
+        if UI[editorKey] then return UI[editorKey] end
+        local paragraph = UI[prefix .. "BoonOrderParagraph"]
+        local anchor = controlFrame(paragraph)
+        if not anchor or not anchor.Parent then return nil end
+        local controls = { controlFor(kind), paragraph, UI[prefix .. "BoonSelectDropdown"] }
+        for _, button in ipairs(UI[prefix .. "BoonLegacyMoveButtons"] or {}) do controls[#controls + 1] = button end
+        local frames = {}
+        for _, control in ipairs(controls) do
+            local frame = controlFrame(control)
+            if not frame then return nil end -- Keep the full original UI on unsupported libraries.
+            frames[#frames + 1] = frame
+        end
+        local parent, before = anchor.Parent, {}
+        for _, child in ipairs(parent:GetChildren()) do before[child] = true end
+        local ok, editor = pcall(Hub.createBoonCardEditor, parent, {
+            title = function() return L("Boons: selecao e prioridade", "Boons: selection and priority") end,
+            emptyText = L("Nenhum boon descoberto. Use Atualizar Boons.", "No boons discovered. Use Refresh Boons."),
+            snapshot = function() return Hub.getBoonCardSnapshot(kind) end,
+            onToggle = function(id, selected) return Hub.toggleBoonCard(kind, id, selected) end,
+            onMove = function(id, index) return Hub.moveBoonCard(kind, id, index) end,
+            isCurrent = function() return Runtime.alive and anchor.Parent == parent end,
+            palette = function()
+                return {
+                    background = anchor.BackgroundColor3,
+                    text = paragraph.TitleLabel and paragraph.TitleLabel.TextColor3 or Color3.fromRGB(240, 240, 240),
+                    subtext = paragraph.DescLabel and paragraph.DescLabel.TextColor3 or Color3.fromRGB(200, 200, 200),
+                    accent = Color3.fromRGB(72, 138, 182),
+                }
+            end,
+        })
+        if not ok or type(editor) ~= "table" or not editor.Root then
+            for _, child in ipairs(parent:GetChildren()) do
+                if not before[child] then pcall(function() child:Destroy() end) end
+            end
+            if Hub.reportError then Hub.reportError("boon card editor", ok and "Could not mount editor" or editor) end
+            return nil
+        end
+        editor.Root.LayoutOrder = anchor.LayoutOrder
+        UI[editorKey] = editor
+        for _, frame in ipairs(frames) do frame.Visible = false end
+        bindLanguage(function() if Runtime.alive then editor:Refresh() end end)
+        return editor
+    end
+end
+
+
 -- BEGIN DEFENSE RAID-STYLE BOON CONTROLS
 do
     local defaults = {'frenzy','might','quickcast','finisher','fortitude','reinforcements'}
@@ -12762,6 +13386,7 @@ do
         return order
     end
     local function order() return normalize(UI.DefenseBoonPriority and UI.DefenseBoonPriority.Value) end
+    Hub.getDefenseBoonOrder, Hub.defenseBoonNames = order, names
     local function labels(ids)
         local out = {}
         for _,id in ipairs(ids) do out[#out+1]=names[id] end
@@ -12784,6 +13409,7 @@ do
             if same then for i,label in ipairs(values) do if picker.Values[i]~=label then same=false;break end end end
             if not same then picker:SetValues(values,table.find(values,picker.Value) and picker.Value or values[1]) end
         end
+        if UI.DefenseBoonCardEditor then UI.DefenseBoonCardEditor:Refresh() return end
         if not UI.DefenseBoonOrderParagraph then return end
         local allowed,lines = {},{}
         for _,id in ipairs(Hub.getDefenseBoonPriority()) do allowed[id]=true end
@@ -12817,23 +13443,25 @@ do
         UI.DefenseBoonPriority:SetValue(table.concat(ranked,', '))
         return true
     end
-    UI.DefenseBoonDropdown = addHubControl(Tabs.Defense,'AddDropdown','DefenseBoonCardSelect',{
+    UI.DefenseBoonDropdown = Hub.addBoonUiControl(Tabs.Defense,'AddDropdown','DefenseBoonCardSelect',{
         Title=T('Boons Preferidos (Defesa)','Preferred Boons (Defense)'),
         Values=labels(defaults),Multi=true,Default=labels(defaults),
     })
     UI.DefenseBoonDropdown:OnChanged(Hub.renderDefenseBoonPriority)
-    UI.DefenseBoonOrderParagraph = addHubControl(Tabs.Defense,'AddParagraph',{
+    UI.DefenseBoonOrderParagraph = Hub.addBoonUiControl(Tabs.Defense,'AddParagraph',{
         Title=T('Prioridade dos Boons (Topo = Maior)','Boon Priority (Top = Highest)'),Content='',
     })
-    UI.DefenseBoonSelectDropdown = addHubControl(Tabs.Defense,'AddDropdown','DefenseBoonToMove',{
+    UI.DefenseBoonSelectDropdown = Hub.addBoonUiControl(Tabs.Defense,'AddDropdown','DefenseBoonToMove',{
         Title=T('Boon para Mover','Boon to Move'),Values=labels(order()),Multi=false,Default=1,
     })
+    UI.DefenseBoonLegacyMoveButtons = {}
     for _,action in ipairs({{'up','Mover para Cima','Move Up'},{'down','Mover para Baixo','Move Down'},{'top','Mover para o Topo','Move to Top'}}) do
-        addHubControl(Tabs.Defense,'AddButton',{
+        UI.DefenseBoonLegacyMoveButtons[#UI.DefenseBoonLegacyMoveButtons + 1] = Hub.addBoonUiControl(Tabs.Defense,'AddButton',{
             Title=T(action[2],action[3]),
             Callback=function() Hub.moveDefenseBoon(UI.DefenseBoonSelectDropdown.Value,action[1]) end,
         })
     end
+    Hub.mountBoonCardEditor("defense")
     bindLanguage(Hub.renderDefenseBoonPriority)
 end
 -- END DEFENSE RAID-STYLE BOON CONTROLS
@@ -14839,6 +15467,10 @@ local function buildRaidTab()
         Title = T("Status da Raid", "Raid Status"),
         Content = T("Selecione a Raid e o Tier desbloqueado abaixo.", "Select the Raid and an unlocked Tier below.")
     })
+    UI.RaidPhaseParagraph = addHubControl(Tabs.Raid, "AddParagraph", {
+        Title = T("Fase e espera da Raid", "Raid Phase and Wait Status"),
+        Content = T("Aguardando estado nativo da Raid.", "Waiting for native Raid state."),
+    })
     local syncingInput, constructingControls = false, true
     local function updateTierInfo()
         if not UI.RaidTierInfoParagraph then return end
@@ -15041,7 +15673,7 @@ local function buildRaidTab()
             if not knownChoices[id] then boonChoices[#boonChoices + 1] = id knownChoices[id] = true end
         end
     end
-    UI.RaidBoonDropdown = addHubControl(Tabs.Raid, "AddDropdown", "RaidBoonCardSelect", {
+    UI.RaidBoonDropdown = Hub.addBoonUiControl(Tabs.Raid, "AddDropdown", "RaidBoonCardSelect", {
         Title = T("Carta / Boon Preferido (Raid_VoteCard)", "Preferred Boon Card (Raid_VoteCard)"),
         Values = boonChoices,
         Multi = true,
@@ -15052,20 +15684,22 @@ local function buildRaidTab()
         Hub.syncRaidBoonPreferences()
     end)
 
-    UI.RaidBoonOrderParagraph = addHubControl(Tabs.Raid, "AddParagraph", {
+    UI.RaidBoonOrderParagraph = Hub.addBoonUiControl(Tabs.Raid, "AddParagraph", {
         Title = T("Prioridade dos Boons (Topo = Maior)", "Boon Priority (Top = Highest)"), Content = "",
     })
-    UI.RaidBoonSelectDropdown = addHubControl(Tabs.Raid, "AddDropdown", "RaidBoonToMove", {
+    UI.RaidBoonSelectDropdown = Hub.addBoonUiControl(Tabs.Raid, "AddDropdown", "RaidBoonToMove", {
         Title = T("Boon para Mover", "Boon to Move"), Values = table.clone(Hub.raidBoonOrder),
         Multi = false, Default = Hub.raidBoonOrder[1],
     })
+    UI.RaidBoonLegacyMoveButtons = {}
     for _, action in ipairs({ { "up", "Mover para Cima", "Move Up" },
         { "down", "Mover para Baixo", "Move Down" }, { "top", "Mover para o Topo", "Move to Top" } }) do
-        addHubControl(Tabs.Raid, "AddButton", {
+        UI.RaidBoonLegacyMoveButtons[#UI.RaidBoonLegacyMoveButtons + 1] = Hub.addBoonUiControl(Tabs.Raid, "AddButton", {
             Title = T(action[2], action[3]),
             Callback = function() Hub.moveRaidBoon(UI.RaidBoonSelectDropdown.Value, action[1]) end,
         })
     end
+    Hub.mountBoonCardEditor("raid")
     Hub.mergeRaidBoonIds(restoredVoteCards)
     bindLanguage(Hub.renderRaidBoonPriority)
     addHubControl(Tabs.Raid, "AddButton", {
@@ -19251,38 +19885,45 @@ Hub.retireCombatWorker = function(worker)
 end
 
 Hub.observeRaidProgress = function(observation, target, now)
+    local function finite(value) return type(value) == "number" and value == value and math.abs(value) < math.huge end
+    local function whole(value, minimum) return finite(value) and value >= minimum and value % 1 == 0 end
     local state = ReplicatedStorage:FindFirstChild("GamemodeState")
     local arena = state and state:GetAttribute("CurrentArena")
     local wave = state and state:GetAttribute("CurrentWave")
     local count = state and state:GetAttribute("EnemiesRemaining")
-    if Hub.noteRaidBudgetCombat and ((type(count) == "number" and count > 0) or target ~= nil) then Hub.noteRaidBudgetCombat() end
+    local activity = state and state:GetAttribute("ActivityId")
+    local stageLabel = state and state:GetAttribute("StageLabel")
+    if Hub.noteRaidBudgetCombat and ((finite(count) and count > 0) or target ~= nil) then Hub.noteRaidBudgetCombat() end
     local hp = target and Components and Components.CurrentHealth and ecsGet(target, Components.CurrentHealth)
     if type(hp) == "table" then hp = hp.current or hp.Current or hp.hp or hp.Health or hp.value end
     local worldEpoch = Hub.worldCacheEpoch or 0
     local map, stage, raid = Hub.combatChestWorld()
     local context = observation.diagnosticContext
-    if not context or context.instance ~= state or context.worldEpoch ~= worldEpoch
+    local contextChanged = not context or context.instance ~= state or context.worldEpoch ~= worldEpoch
         or context.map ~= map or context.stage ~= stage or context.raid ~= raid
-        or context.arena ~= arena or context.wave ~= wave or context.enemies ~= count then
+        or context.activity ~= activity or context.stageLabel ~= stageLabel
+    if contextChanged or context.arena ~= arena or context.wave ~= wave or context.enemies ~= count then
         observation.missingTargetAt = nil
         observation.diagnosticContext = { instance = state, worldEpoch = worldEpoch, map = map,
-            stage = stage, raid = raid, arena = arena, wave = wave, enemies = count }
+            stage = stage, raid = raid, activity = activity, stageLabel = stageLabel,
+            arena = arena, wave = wave, enemies = count }
     end
-    observation.at = now
-    observation.status = type(count) == "number" and count > 0 and target == nil and "no actionable target" or "unknown"
-    if observation.status == "no actionable target" then
+    observation.at, observation.generation = now, CombatState.generation
+    observation.status = whole(count, 0) and count > 0 and target == nil and "no actionable target" or "unknown"
+    if observation.status == "no actionable target" and finite(now) and now >= 0 then
         observation.missingTargetAt = observation.missingTargetAt or now
     else
         observation.missingTargetAt = nil
     end
     CombatState.raidObservation = observation
-    if type(arena) ~= "number" or type(wave) ~= "number" or type(count) ~= "number"
-        or (target ~= nil and type(hp) ~= "number") or (count > 0 and target == nil) then
+    -- CurrentWave is absent in native Raid segments. Missing essentials remain unknown.
+    if not finite(now) or now < 0 or not whole(arena, 1) or not whole(count, 0)
+        or (wave ~= nil and not whole(wave, 0))
+        or (target ~= nil and (not finite(hp) or hp < 0)) or (count > 0 and target == nil) then
         observation.usable = false
         return false
     end
-    if not observation.usable or observation.instance ~= state or observation.worldEpoch ~= worldEpoch
-        or observation.map ~= map or observation.stage ~= stage or observation.raid ~= raid then
+    if not observation.usable or contextChanged or not finite(observation.since) or now < observation.since then
         observation.since = now
     elseif arena ~= observation.arena or wave ~= observation.wave or count ~= observation.count
         or (target == observation.target and hp ~= nil and observation.hp ~= nil and hp < observation.hp) then
@@ -19290,12 +19931,122 @@ Hub.observeRaidProgress = function(observation, target, now)
     end
     observation.instance, observation.worldEpoch = state, worldEpoch
     observation.map, observation.stage, observation.raid = map, stage, raid
+    observation.activity, observation.stageLabel = activity, stageLabel
     observation.usable, observation.arena, observation.wave, observation.count = true, arena, wave, count
     observation.target, observation.hp = target, hp
     local stalled = now - observation.since >= Config.RaidFlow.ProgressTimeoutSeconds
     observation.status = stalled and "stalled: no progress observed" or "observing progress"
     return stalled
 end
+
+-- Passive summary: native attributes and existing bounded caches only; no discovery or dispatch.
+Hub.getRaidDiagnostics = function()
+    local function finite(v) return type(v) == "number" and v == v and math.abs(v) < math.huge end
+    local function whole(v, minimum) return finite(v) and v >= minimum and v % 1 == 0 end
+    local function text(v, limit)
+        if type(v) ~= "string" and not finite(v) then return "unknown" end
+        return tostring(v):gsub("[%c]", " "):sub(1, limit or 180)
+    end
+    local now = os.clock()
+    local state = ReplicatedStorage:FindFirstChild("GamemodeState")
+    local function attr(name) return state and state:GetAttribute(name) end
+    local activity, label = attr("ActivityId"), attr("StageLabel")
+    local arena, maximum, wave, enemies = attr("CurrentArena"), attr("MaxArena"), attr("CurrentWave"), attr("EnemiesRemaining")
+    local map, stage, raid = Hub.combatChestWorld()
+    local phase = text(label)
+    if type(label) == "string" and #label <= 2048 then
+        local ok, decoded = pcall(HttpService.JSONDecode, HttpService, label)
+        if ok and type(decoded) == "table" and type(decoded.template) == "string" then
+            local template, args = decoded.template, decoded.args
+            if template:find("Boss", 1, true) then phase = "Boss"
+            elseif template:find("Segment", 1, true) and type(args) == "table" and whole(args.n, 1) then phase = "Segment " .. tostring(args.n)
+            else phase = text(template) end
+        end
+    end
+    local serverOk, serverNow = pcall(workspace.GetServerTimeNow, workspace)
+    local ends, stopped = attr("TimerEndsAt"), attr("TimerStoppedAt")
+    local timer = "unknown (native timer/server time unavailable)"
+    if serverOk and finite(serverNow) and finite(ends) and ends >= 0
+        and (stopped == nil or (finite(stopped) and stopped >= 0 and stopped <= serverNow)) then
+        timer = tostring(math.max(0, math.ceil(ends - (stopped or serverNow)))) .. "s ("
+            .. (stopped ~= nil and "paused" or "remaining") .. ")"
+    end
+    local farm = UI.RaidFarmingTeamDropdown and UI.RaidFarmingTeamDropdown.Value
+    local drop = UI.RaidDropTeamDropdown and UI.RaidDropTeamDropdown.Value
+    local teams, pending = Hub.raidTeamState or {}, nil
+    local p = teams.pending
+    if type(p) == "table" and p.worldEpoch == (Hub.worldCacheEpoch or 0) and p.resultEpoch == (raidRuntimeState.resultEpoch or 0)
+        and p.generation == CombatState.generation and p.configVersion == teams.configVersion
+        and p.map == map and p.gamemode == workspace:GetAttribute("GamemodeId") then pending = p end
+    local ui = Hub.raidUiCache
+    local uiFresh = type(ui) == "table" and finite(ui.at) and now >= ui.at and now - ui.at <= 3
+    local vote = Hub.raidVoteObserved
+    local intermissionAttribute = type(RaidRunConfig) == "table" and RaidRunConfig.INTERMISSION_ATTRIBUTE
+    local voteCurrent = type(vote) == "table" and vote.instance == state and vote.worldEpoch == (Hub.worldCacheEpoch or 0)
+        and vote.arena == arena and vote.wave == wave and vote.enemies == enemies and not vote.decoding
+        and not vote.intermissionInvalid and type(intermissionAttribute) == "string"
+        and vote.intermissionDecodedRaw == attr(intermissionAttribute) and type(vote.intermissionDecodedRaw) == "string"
+    local offered, matched, nativeStatus = {}, false, "unknown (no current cached native offer)"
+    if voteCurrent and vote.offersKnown and type(vote.offeredCards) == "table" then
+        local selected = UI.RaidBoonDropdown and UI.RaidBoonDropdown.Value
+        for index = 1, math.min(64, #vote.offeredCards) do
+            local id = vote.offeredCards[index]
+            if type(id) == "string" then
+                offered[#offered + 1] = text(id, 64)
+                if type(selected) == "table" and selected[id] == true then matched = true end
+            end
+        end
+        nativeStatus = "native offer [" .. table.concat(offered, ", ") .. "]"
+    end
+    local o = CombatState.raidObservation
+    local observed = type(o) == "table" and o.instance == state and o.worldEpoch == (Hub.worldCacheEpoch or 0)
+        and o.map == map and o.stage == stage and o.raid == raid and o.activity == activity and o.stageLabel == label
+        and o.generation == CombatState.generation and o.arena == arena and o.wave == wave and o.count == enemies
+        and finite(o.at) and now >= o.at and now - o.at <= 3
+    -- Unusable samples retain their context without publishing old arena/count as current.
+    local context = type(o) == "table" and o.diagnosticContext
+    if not observed and type(context) == "table" and context.instance == state and context.worldEpoch == (Hub.worldCacheEpoch or 0)
+        and context.map == map and context.stage == stage and context.raid == raid and context.activity == activity
+        and context.stageLabel == label and context.arena == arena and context.wave == wave and context.enemies == enemies
+        and o.generation == CombatState.generation and finite(o.at) and now >= o.at and now - o.at <= 3 then observed = true end
+    local combat = observed and text(o.status) or "unknown (no current combat observation)"
+    local blocker
+    if raidRuntimeState.inMatchResults or workspace:GetAttribute("RunOver") == true or (uiFresh and ui.resultsVisible) then
+        blocker = "results; awaiting configured result/reward action"
+    elseif raidRuntimeState.transitioning then blocker = "transition; awaiting native context"
+    elseif not Runtime.alive or CombatState.intentionalStop or not (UI.AutoRaidToggle and UI.AutoRaidToggle.Value) then blocker = "Auto Raid disabled or intentionally stopped"
+    elseif pending then blocker = "team " .. text(pending.slot) .. " request; awaiting confirmation"
+    elseif finite(teams.holdAttackUntil) and teams.holdAttackUntil > now then blocker = "team preparation; " .. text(teams.lastStatus)
+    elseif voteCurrent and vote.active == true and vote.offersKnown and not matched and not raidRuntimeState.cardVoteConfirmed then
+        blocker = "no selected boon is offered; waiting for your choice (" .. nativeStatus .. ")"
+    elseif raidRuntimeState.cardVotePending and raidRuntimeState.selectedCard and not raidRuntimeState.cardVoteConfirmed then blocker = "awaiting vote acknowledgment; dispatch is unconfirmed"
+    elseif raidRuntimeState.stageReadyPending or raidRuntimeState.cardVoteConfirmed or (uiFresh and ui.ready) then
+        blocker = raidRuntimeState.lastReadyAt and "awaiting Ready advancement; dispatch is unconfirmed" or "Ready pending; awaiting native advancement"
+    elseif voteCurrent and vote.active == true then blocker = "native boon choice pending"
+    elseif Hub.rewardContinueState or (finite(Hub.rewardShowArrivalUntil) and Hub.rewardShowArrivalUntil > now) then
+        blocker = "reward work (cached); " .. text(Hub.rewardContinueStatus)
+    elseif observed then blocker = combat
+    elseif whole(enemies, 0) and enemies > 0 then blocker = "combat state unknown; actionable target unconfirmed"
+    else blocker = "unknown; no confirmed pending action (enemy count alone does not confirm a clear)" end
+    local lines = {
+        "Activity: " .. text(activity) .. " | Phase: " .. phase .. " | Map: " .. text(map),
+        "Arena (phase): " .. (whole(arena, 1) and text(arena) or "unknown") .. "/" .. (whole(maximum, 1) and text(maximum) or "unknown")
+            .. " | Enemies: " .. (whole(enemies, 0) and text(enemies) or "unknown") .. (wave ~= nil and (" | Wave: " .. (whole(wave, 0) and text(wave) or "unknown")) or ""),
+        "Timer: " .. timer,
+        "Blocker: " .. blocker,
+        "Teams: farming=" .. text(farm) .. " drop=" .. text(drop) .. "; current confirmation unknown; cached status: " .. text(teams.lastStatus),
+        "Native vote: " .. nativeStatus,
+        "Combat observation: " .. combat,
+    }
+    return "Raid phase and blocker", table.concat(lines, "\n")
+end
+
+Hub.updateRaidDiagnostics = function()
+    local title, content = Hub.getRaidDiagnostics()
+    if UI.RaidPhaseParagraph then setParagraphText(UI.RaidPhaseParagraph, content) end
+    return title, content
+end
+
 
 Hub.regenRunCurrent = function(mode, generation)
     if not Hub.isCombatRunCurrent(mode, generation) then return false end
@@ -25097,6 +25848,7 @@ task.spawn(function()
         pcall(Hub.tryResumeRaidOnLobby)
         pcall(Hub.observeRaidResultCombat)
         pcall(Hub.superviseCombatWorker)
+        if Hub.updateRaidDiagnostics then pcall(Hub.updateRaidDiagnostics) end
         pcall(Hub.tickRewardAutomation)
         if Hub.maintainFarmBossDetour then pcall(Hub.maintainFarmBossDetour) end
         if Hub.tickIndependentBossVisits then pcall(Hub.tickIndependentBossVisits) end
