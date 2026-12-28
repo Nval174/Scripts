@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Raid Reliability and Boon Cards fix9. Run the complete bundle.
+-- Cosmic Hub v7.8.16 Glass Boons, Champion Search and Dungeon Priority fix10. Run the complete bundle.
 -- BEGIN COSMIC PRESENTS FIX3 UPGRADE
 do
     if game.GameId ~= 10778033190 then return end
@@ -170,7 +170,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_raid_boon_fix9_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_ui_search_fix10_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -5848,12 +5848,20 @@ do
 
     Hub.createBoonCardEditor = function(parentFrame, options)
         local surface, cardColor, accent, foreground, muted
+        local surfaceAlpha, cardAlpha, selectedAlpha, dragAlpha
+        local function alpha(value, fallback)
+            return type(value) == "number" and value == value and math.clamp(value, 0, 1) or fallback
+        end
         local function readPalette()
             local palette = (type(options.palette) == "function" and options.palette() or options.palette) or options.theme or {}
             surface = palette.background or palette.surface or Color3.fromRGB(30, 29, 37)
             foreground = palette.text or Color3.fromRGB(244, 240, 255)
             muted = palette.subtext or palette.muted or Color3.fromRGB(197, 187, 216)
             accent = palette.accent or Color3.fromRGB(185, 143, 255)
+            surfaceAlpha = alpha(palette.backgroundTransparency, .82)
+            cardAlpha = alpha(palette.cardTransparency, .72)
+            selectedAlpha = alpha(palette.selectedTransparency, math.max(0, cardAlpha - .12))
+            dragAlpha = alpha(palette.dragTransparency, math.min(.24, selectedAlpha))
             cardColor = palette.card or Color3.fromRGB(
                 (surface.R * .94 + foreground.R * .06) * 255,
                 (surface.G * .94 + foreground.G * .06) * 255,
@@ -5886,10 +5894,11 @@ do
             table.clear(bucket)
         end
         local root = make("Frame", "BoonCardEditor", parentFrame, {
-            BackgroundColor3 = surface, BorderSizePixel = 0,
+            BackgroundColor3 = surface, BackgroundTransparency = surfaceAlpha, BorderSizePixel = 0,
             Size = UDim2.new(1, 0, 0, headerHeight), ClipsDescendants = true,
         })
         round(root, 8)
+        make("UIStroke", "SurfaceBorder", root, {Color = foreground, Thickness = 1, Transparency = .91})
         controller.Root = root
         local header = make("TextButton", "Header", root, {
             BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, headerHeight),
@@ -6011,6 +6020,8 @@ do
                 end
                 if old.row.Parent then
                     old.row.BackgroundColor3 = cardColor
+                    old.row.BackgroundTransparency = old.rowTransparency
+                    old.row:FindFirstChild("CardBorder").Enabled = true
                     old.row:FindFirstChild("DragOutline").Enabled = false
                     old.row:FindFirstChild("DragSlot").Visible = false
                     old.row:FindFirstChild("MoveUp").Visible, old.row:FindFirstChild("MoveDown").Visible = true, true
@@ -6044,6 +6055,12 @@ do
         local function scale()
             return root.Size.Y.Offset > 0 and math.max(.01, root.AbsoluteSize.Y / root.Size.Y.Offset) or 1
         end
+        local function nearViewport(x, y)
+            local left, top, right, bottom = visibleBounds()
+            local outsideBand = headerHeight * scale()
+            return right > left and bottom > top and x >= left and x <= right
+                and y >= top - outsideBand and y <= bottom + outsideBand
+        end
         -- InputObject.Position and AbsolutePosition share CoreUISafeInsets coordinates.
         -- Compare rendered bounds directly; convert only the insertion overlay back to local units.
         local function updateTarget()
@@ -6056,14 +6073,15 @@ do
             local minY = viewY + (visibleTop - list.AbsolutePosition.Y) / z + 4
             local maxY = viewY + (visibleBottom - list.AbsolutePosition.Y) / z - rowHeight - 4
             d.row.Position = UDim2.fromOffset(4, math.clamp(localY, minY, math.max(minY, maxY)))
-            if not d.moved or not inside(d.x, d.y) then insertion.Visible = false; return end
+            if not d.moved or not nearViewport(d.x, d.y) then insertion.Visible = false; return end
+            local hoverY = math.clamp(d.y, visibleTop, visibleBottom)
             -- Use immutable logical slots, never the siblings' animated positions.
             local target, remaining = 1, 0
             for index, id in ipairs(data.ids) do
                 if id ~= d.id then
                     remaining += 1
                     local midpoint = list.AbsolutePosition.Y + (slotY(index) - viewY + rowHeight / 2) * z
-                    if d.y >= midpoint then target = remaining + 1 else break end
+                    if hoverY >= midpoint then target = remaining + 1 else break end
                 end
             end
             target = math.clamp(target, 1, #data.ids)
@@ -6079,7 +6097,7 @@ do
             local marker = list.AbsolutePosition.Y + (slotY(target) - viewY - rowGap / 2) * z
             local top, bottom = visibleTop + 1, math.max(visibleTop + 1, visibleBottom - 2)
             insertion.Position = UDim2.fromOffset(12, (math.clamp(marker, top, bottom) - root.AbsolutePosition.Y) / z)
-            insertion.Visible = true
+            insertion.Visible = inside(d.x, d.y)
         end
         local function movePointer(input)
             if not validDrag() then return end
@@ -6120,7 +6138,8 @@ do
             if viewportHeight <= 0 then return end
             drag = {id = id, row = row, input = input, startX = input.Position.X, startY = input.Position.Y,
                 x = input.Position.X, y = input.Position.Y, moved = false, target = table.find(data.ids, id),
-                grabOffset = (input.Position.Y - row.AbsolutePosition.Y) / scale(), scrollers = {}, elevations = {}, positions = {}}
+                grabOffset = (input.Position.Y - row.AbsolutePosition.Y) / scale(), rowTransparency = row.BackgroundTransparency,
+                scrollers = {}, elevations = {}, positions = {}}
             -- Fit only the drag viewport, preserving content pixels. This gives the
             -- native canvas valid bounds that can reach both ends while parents are locked.
             local shift = (top - list.AbsolutePosition.Y) / scale()
@@ -6148,6 +6167,8 @@ do
                 for _, child in ipairs(node:GetChildren()) do elevate(child) end
             end
             elevate(row)
+            row.BackgroundTransparency = dragAlpha
+            row:FindFirstChild("CardBorder").Enabled = false
             row:FindFirstChild("DragOutline").Enabled = true
             row:FindFirstChild("DragSlot").Visible = true
             row:FindFirstChild("DragSlot").Text = "Slot " .. drag.target
@@ -6168,11 +6189,14 @@ do
         local function buildRow(id, index, priority)
             local row = make("Frame", "Boon_" .. tostring(id), list, {
                 BackgroundColor3 = cardColor, BorderSizePixel = 0, ZIndex = 3,
+                BackgroundTransparency = data.selected[id] and selectedAlpha or cardAlpha,
                 Position = UDim2.fromOffset(4, 4 + (index - 1) * (rowHeight + rowGap)),
                 Size = UDim2.new(1, -14, 0, rowHeight),
             })
             round(row, 6)
-            make("UIStroke", "DragOutline", row, {Color = accent, Thickness = 1.5, Enabled = false})
+            make("UIStroke", "CardBorder", row, {Color = data.selected[id] and accent or foreground,
+                Thickness = 1, Transparency = data.selected[id] and .68 or .91})
+            make("UIStroke", "DragOutline", row, {Color = accent, Thickness = 1.5, Transparency = .12, Enabled = false})
             rows[id] = row
             local grip = make("TextButton", "Grip", row, {
                 BackgroundTransparency = 1, Position = UDim2.fromOffset(0, 0), Size = UDim2.fromOffset(28, rowHeight),
@@ -6255,6 +6279,8 @@ do
             cancelDrag()
             readPalette()
             root.BackgroundColor3 = surface
+            root.BackgroundTransparency = surfaceAlpha
+            root:FindFirstChild("SurfaceBorder").Color = foreground
             title.TextColor3, empty.TextColor3 = foreground, muted
             list.ScrollBarImageColor3, insertion.BackgroundColor3 = muted, accent
             placeholder.BackgroundColor3, placeholder:FindFirstChild("Border").Color = accent, accent
@@ -6295,7 +6321,7 @@ do
             if not validDrag() or not drag.moved then return end
             local d = drag
             local _, top, _, bottom = visibleBounds()
-            if inside(d.x, d.y) then
+            if nearViewport(d.x, d.y) then
                 local edge = math.min(32 * scale(), math.max(0, bottom - top) / 3)
                 local velocity = d.y < top + edge and -1 or d.y > bottom - edge and 1 or 0
                 if velocity ~= 0 then
@@ -10306,6 +10332,11 @@ Hub.isAbilityOnCooldown = function(ent)
         if type(cd) == "number" and cd > 0 then
             return true
         elseif type(cd) == "table" then
+            -- Native AbilityReady compares readyAt against server time.
+            if type(cd.readyAt) == "number" and cd.readyAt == cd.readyAt
+                and cd.readyAt < math.huge and cd.readyAt > workspace:GetServerTimeNow() then
+                return true
+            end
             if type(cd.remaining) == "number" and cd.remaining > 0 then
                 return true
             end
@@ -13350,6 +13381,7 @@ do
             palette = function()
                 return {
                     background = anchor.BackgroundColor3,
+                    backgroundTransparency = anchor.BackgroundTransparency,
                     text = paragraph.TitleLabel and paragraph.TitleLabel.TextColor3 or Color3.fromRGB(240, 240, 240),
                     subtext = paragraph.DescLabel and paragraph.DescLabel.TextColor3 or Color3.fromRGB(200, 200, 200),
                     accent = Color3.fromRGB(72, 138, 182),
@@ -14466,7 +14498,7 @@ local function buildOpTab()
 
     UI.OpBypassAbilityLockoutToggle = addHubControl(Tabs.OP, "AddToggle", "OpBypassAbilityLockout", {
         Title = T("Tentativas de Habilidade (Experimental)", "Ability Attempts (Experimental)"),
-        Description = T("Ignora apenas a checagem local e repete pedidos de habilidade. Não confirma que o servidor aceite ou remova o cooldown.", "Skips the local check and repeats ability requests. Server acceptance and cooldown bypass are unverified."),
+        Description = T("Requer Habilidades Automáticas. Repete pedidos locais; aceitação do servidor e remoção de cooldown não verificadas.", "Requires Auto Abilities. Repeats local requests; server acceptance and cooldown bypass remain unverified."),
         Default = false
     })
 
@@ -14544,6 +14576,64 @@ buildOpTab()
 -- ============================================================================
 -- ABA 5: TRAIT (APENAS SELECIONAR CHAMPION + TOGGLE REFRESH INVENTÁRIO)
 -- ============================================================================
+-- BEGIN TRAIT CHAMPION NAME SEARCH
+Hub.installTraitChampionSearch = function(options)
+    local dropdown, input = options.dropdown, options.input
+    local nativeSetValues, nativeSetValue = dropdown.SetValues, dropdown.SetValue
+    local catalog = table.clone(options.values or dropdown.Values or {})
+    local query, writingSelection = "", false
+
+    local function normalize(value)
+        local text = tostring(value or ""):gsub("%s+", " ")
+        return string.lower((text:match("^%s*(.-)%s*$")))
+    end
+
+    local function visibleValues(selection)
+        local visible, matches = {}, 0
+        for _, label in ipairs(catalog) do
+            local name = normalize(options.nameForLabel(label))
+            local matched = query == "" or string.find(name, query, 1, true) ~= nil
+            if matched then matches += 1 end
+            if matched or (type(selection) == "table" and selection[label] == true) then
+                visible[#visible + 1] = label
+            end
+        end
+        if options.describe then options.describe(matches, #catalog, query) end
+        return visible
+    end
+
+    -- Cache the full inventory; only native display choices receive the query.
+    function dropdown:SetValues(values, selection)
+        if values ~= nil then catalog = table.clone(values) end
+        local visible = visibleValues(selection ~= nil and selection or self.Value)
+        writingSelection = true
+        nativeSetValues(self, visible, selection)
+        writingSelection = false
+    end
+
+    function dropdown:SetValue(selection)
+        -- Fluent rejects labels absent from Values. Admit incoming saved UIDs'
+        -- current labels before allowing its normal selection/change callbacks.
+        nativeSetValues(self, visibleValues(selection), nil)
+        writingSelection = true
+        nativeSetValue(self, selection)
+        writingSelection = false
+    end
+
+    dropdown:OnChanged(function()
+        if not writingSelection then
+            nativeSetValues(dropdown, visibleValues(dropdown.Value), nil)
+        end
+    end)
+    input:OnChanged(function(value)
+        query = normalize(value)
+        -- A query must not change Value, fire OnChanged, or invalidate trait work.
+        nativeSetValues(dropdown, visibleValues(dropdown.Value), nil)
+    end)
+    nativeSetValues(dropdown, visibleValues(dropdown.Value), nil)
+end
+-- END TRAIT CHAMPION NAME SEARCH
+
 local function buildTraitTab()
     local traitCatalog = Hub.buildTraitCatalog()
     local selectedTargetTraits = {}
@@ -14571,6 +14661,7 @@ local function buildTraitTab()
     local function collectSelectableChampionsForTrait()
         local values = {}
         local map = {}
+        local names = {}
         local seenUid = {}
         local nameCounts = {}
 
@@ -14587,6 +14678,7 @@ local function buildTraitTab()
             end
             values[#values + 1] = label
             map[label] = uid
+            names[label] = tostring(name or "Champion")
         end
 
         local owned = getOwnedChampions()
@@ -14616,7 +14708,7 @@ local function buildTraitTab()
             addChoice(cName, lvl, curT, uid)
         end
 
-        return values, map
+        return values, map, names
     end
 
     addHubSection(Tabs.Trait, T("Características (Trait Reroll)", "Traits (Trait Reroll)"))
@@ -14653,7 +14745,7 @@ local function buildTraitTab()
         setParagraphText(UI.traitStatusParagraph, line)
     end
 
-    local initChampVals, champLabelToUid = collectSelectableChampionsForTrait()
+    local initChampVals, champLabelToUid, champLabelToName = collectSelectableChampionsForTrait()
     local traitChampUids = {}
     local traitChampCursor = 0
     if initChampVals[1] then
@@ -14661,11 +14753,38 @@ local function buildTraitTab()
         traitChampUids[1] = selectedChampUidForTrait
     end
 
+
+    Hub.settingsExcluded.TraitChampionNameSearch = true
+    local TraitChampionSearchInput = addHubControl(Tabs.Trait, "AddInput", "TraitChampionNameSearch", {
+        Title = T("Buscar Champion por nome", "Search Champion by Name"),
+        Placeholder = T("Digite parte do nome...", "Type part of a name..."),
+        Default = "",
+        Finished = false,
+    })
+
     local TraitChampDropdown = addHubControl(Tabs.Trait, "AddDropdown", "TraitChampSelect", {
         Title = T("Selecionar Champion", "Select Champion"),
         Values = initChampVals,
         Multi = true,
         Default = initChampVals[1] and { initChampVals[1] } or {},
+    })
+
+    Hub.installTraitChampionSearch({
+        dropdown = TraitChampDropdown,
+        input = TraitChampionSearchInput,
+        values = initChampVals,
+        nameForLabel = function(label) return champLabelToName[label] end,
+        describe = function(matches, total, query)
+            if total == 0 then
+                TraitChampionSearchInput:SetDesc(L("Nenhum Champion no inventário.", "No champions in inventory."))
+            elseif query == "" then
+                TraitChampionSearchInput:SetDesc(L("Busque pelo nome. Limpe para mostrar todos.", "Search by name. Clear to show all champions."))
+            elseif matches == 0 then
+                TraitChampionSearchInput:SetDesc(L("Nenhum nome encontrado. Selecionados continuam visíveis.", "No matching champion names. Selected champions stay visible."))
+            else
+                TraitChampionSearchInput:SetDesc(string.format(L("%d de %d nomes encontrados. Selecionados continuam visíveis.", "%d of %d names match. Selected champions stay visible."), matches, total))
+            end
+        end,
     })
 
     -- Giro percorre a lista marcada em rodízio: um Champion por giro.
@@ -14693,8 +14812,8 @@ local function buildTraitTab()
         for uid in pairs(traitRuntimeState.receipts or {}) do
             if not isKnownTraitChampion(uid) then traitRuntimeState.receipts[uid] = nil end
         end
-        local vals, mp = collectSelectableChampionsForTrait()
-        champLabelToUid = mp
+        local vals, mp, names = collectSelectableChampionsForTrait()
+        champLabelToUid, champLabelToName = mp, names
         local kept, keptCount = {}, 0
         for _, label in ipairs(vals) do
             local uid = mp[label]
@@ -22324,10 +22443,35 @@ function P.fullClear(f)
  end
  return receipts==f.chests and receipts==f.opened
 end
-function P.bossReady(f, focusBoss)
+-- BEGIN DUNGEON RED GATE PRIORITY
+-- Intent follows the current native run, never the selected entry dropdown.
+function P.redFirst(o)
+ if type(o)~='table'or o.focusBoss~=true or o.redGateRepeat~=true then return false end
+ local rank=P.activity(o.activityId)
+ local s=o.snapshot
+ if o.mode~='dungeon'or not rank or type(s)~='table'or s.gamemodeId~='dungeon'
+  or s.activityId~=o.activityId or s.status~='ongoing'or type(s.runId)~='string'or #s.runId==0
+  or not finite(s.startedAtServerTime)or s.startedAtServerTime<=0 then return 'unknown' end
+ return rank=='A'or rank=='S'
+end
+function P.redCleared(f)
+ if type(f)~='table'or type(f.rooms)~='table'or type(f.byId)~='table'then return false end
+ local found=false
+ for _,r in ipairs(f.rooms)do
+  if r.kind=='red_gate'then
+   found=true
+   if f.byId[r.id]~=r or r.cleared~=true or r.chest~='open'then return false end
+  end
+ end
+ return found
+end
+-- END DUNGEON RED GATE PRIORITY
+function P.bossReady(f, focusBoss, redFirst)
     if type(f) ~= 'table' or type(f.rooms) ~= 'table' or type(f.byId) ~= 'table'
         or not integer(f.totalRooms, 2, 256) or f.hasKey ~= true
         or not integer(f.gate, 1, f.totalRooms) or not f.byId[f.gate] or f.byId[f.gate].kind ~= 'boss' then return false end
+    if focusBoss == true and redFirst ~= nil and redFirst ~= false
+        and (redFirst ~= true or not P.redCleared(f)) then return false end
     return P.fullClear(f) or focusBoss == true
 end
 
@@ -22353,7 +22497,24 @@ local function unfinished(r)
  return r.kind~='boss'and(not r.cleared or r.kind=='unknown'
   or((r.kind=='treasure'or r.kind=='red_gate')and r.chest~='open'))
 end
-function P.next(f,current,focusBoss)
+local function redRoute(f,current)
+ local targets={}
+ for _,r in ipairs(f.rooms)do
+  if r.kind=='red_gate'and(r.cleared~=true or r.chest~='open')then targets[r.id]=true end
+ end
+ if next(targets)==nil then return nil end
+ local queue,seen,first={current},{[current]=true},{}
+ for _,id in ipairs(queue)do
+  if id~=current and targets[id]then return {kind='move',room=id,step=first[id]}end
+  for _,nextId in ipairs(f.byId[id].neighbors)do
+   if not seen[nextId]and f.byId[nextId].kind~='boss'then
+    seen[nextId]=true;first[nextId]=first[id]or nextId;queue[#queue+1]=nextId
+   end
+  end
+ end
+ return {kind='wait',reason='Waiting for a Red Gate route that does not enter the boss room.'}
+end
+function P.next(f,current,focusBoss,redFirst)
  local function wait(reason)return {kind='wait',reason=reason}end
  if type(f)~='table'or not f.byId or not integer(current,1,f.totalRooms)or not f.byId[current]then return wait('Current Dungeon room is unconfirmed.')end
  local r=f.byId[current]
@@ -22364,10 +22525,17 @@ function P.next(f,current,focusBoss)
  if f.bossActive then return wait('Boss activation observed; waiting for native boss-room admission.')end
  if r.kind=='unknown'then return wait('Waiting for the native room reveal.')end
  if fights[r.kind]and not r.cleared then return {kind='combat',room=current}end
- if focusBoss==true and P.bossReady(f,true)then return bossRoute(f,current)end
+ local redPending=focusBoss==true and redFirst~=nil and redFirst~=false
+  and(redFirst~=true or not P.redCleared(f))
+ if focusBoss==true and P.bossReady(f,true,redFirst)then return bossRoute(f,current)end
  if r.kind=='treasure'or r.kind=='red_gate'then
   if r.chest=='closed'then return {kind='chest',room=current}end
   if r.chest~='open'then return wait('Waiting for the room chest acknowledgement.')end
+ end
+ if redPending then
+  if redFirst~=true then return wait('Waiting for the current native Dungeon rank before boss admission.')end
+  local red=redRoute(f,current)
+  if red then return red end
  end
  local queue,seen,first={current},{[current]=true},{}
  local destination
@@ -22380,6 +22548,7 @@ function P.next(f,current,focusBoss)
   end
  end
  if destination then return {kind='move',room=destination,step=first[destination]}end
+ if redPending then return wait('Exploring for the Red Gate and its combat and chest receipts before the boss.')end
  if not P.fullClear(f)then return wait('Finishing remaining rooms and chest acknowledgements before the boss.')end
  return bossRoute(f,current)
 end
@@ -22535,7 +22704,7 @@ return function(ports,P,J)
   if now<pending.nextAt then return wait('Waiting for the native Dungeon action acknowledgement.')end
   if pending.attempts>=3 or now-pending.started>=12 then return wait('Dungeon action remains unconfirmed; waiting for fresh native progress.')end
   if a.kind=='boss'and o.focusBoss==true and not C.journal.fullClear and not C.journal.bossFocused then
-   if not P.bossReady(o.floor,true)or not commit(J.change(C.journal,{bossFocused=true}),o)then
+   if not P.bossReady(o.floor,true,P.redFirst(o))or not commit(J.change(C.journal,{bossFocused=true}),o)then
     return wait('Could not preserve the focused boss admission checkpoint.')
    end
   end
@@ -22743,7 +22912,7 @@ return function(ports,P,J)
    if not commit(J.change(j,{fullClear=true}),o)then return wait('Could not preserve the full-clear boss admission checkpoint.')end
   end
   progress(o)
-  return action(P.next(o.floor,o.room,o.focusBoss),o)
+  return action(P.next(o.floor,o.room,o.focusBoss,P.redFirst(o)),o)
  end
  function C:tick()
   if self.busy then return {kind='wait'}end
@@ -22967,7 +23136,8 @@ function D.ports.load()
   return {access=ok and a or nil,highest=highKnown and highest or nil,keys=keyKnown and keys or nil}
  end
  function D.current(o)
-  if type(o)~='table'or o.focusBoss~=(enabled(U.DungeonFocusBossToggle)==true)or not base()or D.epoch~=o.epoch or E.getCharacter()~=o.character or E.getRoot()~=o.root
+  if type(o)~='table'or o.focusBoss~=(enabled(U.DungeonFocusBossToggle)==true)
+   or(o.redGateRepeat==true)~=(enabled(U.DungeonRedGateRepeatToggle)==true)or not base()or D.epoch~=o.epoch or E.getCharacter()~=o.character or E.getRoot()~=o.root
    or W:GetAttribute('GamemodeId')~=o.mode or RS:FindFirstChild('GamemodeState')~=o.state
    or player:GetAttribute('DungeonRoom')~=o.room then return false end
   if(H.worldCacheEpoch or 0)~=o.worldEpoch and not o.travel then return false end
@@ -23298,9 +23468,9 @@ function D.ports.load()
    elseif kind=='chest'then
     return E.openChest~=nil and E.openChest(o,payload.room,owns)==true
    elseif kind=='walkBoss'then
-    return P.bossReady(o.floor,o.focusBoss)and E.walkBoss~=nil and E.walkBoss(o,payload.room,owns)==true
+    return P.bossReady(o.floor,o.focusBoss,P.redFirst(o))and E.walkBoss~=nil and E.walkBoss(o,payload.room,owns)==true
    elseif kind=='boss'then
-    return P.bossReady(o.floor,o.focusBoss)and E.openBoss~=nil and E.openBoss(o,payload.room,owns)==true
+    return P.bossReady(o.floor,o.focusBoss,P.redFirst(o))and E.openBoss~=nil and E.openBoss(o,payload.room,owns)==true
    end
    return false
   end)
@@ -23479,7 +23649,7 @@ return function(E,P)
   return E.finitePosition(position)and finite(range)and range>0 and range<=32 and E.distance(root.Position,position)<=range
  end
  function E.openBoss(o,id,current)
-  if not current()or not P.bossReady(o.floor,o.focusBoss)or id~=o.floor.gate then return false end
+  if not current()or not P.bossReady(o.floor,o.focusBoss,P.redFirst(o))or id~=o.floor.gate then return false end
   local chosen,prompt=bossPrompt()
   if not prompt or prompt.Enabled~=true or not current()then return false end
   local anchor,position=E.anchor(prompt);local root=E.getRoot();local range=prompt.MaxActivationDistance
@@ -23502,7 +23672,7 @@ return function(E,P)
   return pcall(fire,remote)
  end
  function E.walkBoss(o,id,current)
-  if safe()or not current()or not P.bossReady(o.floor,o.focusBoss)or id~=o.floor.gate then return false end
+  if safe()or not current()or not P.bossReady(o.floor,o.focusBoss,P.redFirst(o))or id~=o.floor.gate then return false end
   local function owns()return current()and not safe()end
   local point=P.center(o.floor,id);local root=E.getRoot()
   if not point or not root or not E.finitePosition(root.Position)then return false end
