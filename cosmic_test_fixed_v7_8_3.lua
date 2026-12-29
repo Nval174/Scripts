@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Tower Auto Retry fix12. Run the complete bundle.
+-- Cosmic Hub v7.8.16 Native Visual Settings and Low Detail fix13. Run the complete bundle.
 -- BEGIN COSMIC PRESENTS FIX3 UPGRADE
 do
     if game.GameId ~= 10778033190 then return end
@@ -170,7 +170,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_tower_retry_fix12_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_visuals_fix13_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -11246,20 +11246,51 @@ end
 
 Hub.shouldStripVfxInstance = function(inst)
     return inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam")
-        or inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles")
-        or inst:IsA("Explosion") or inst:IsA("BloomEffect") or inst:IsA("SunRaysEffect")
+        or inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") or inst:IsA("Explosion")
+        or inst:IsA("BloomEffect") or inst:IsA("SunRaysEffect")
+        or inst:IsA("BlurEffect") or inst:IsA("DepthOfFieldEffect")
+end
+
+Hub.isLowDetailCandidate = function(inst)
+    return inst:IsA("BasePart") or inst:IsA("Decal") or inst:IsA("Texture")
+        or inst:IsA("SpecialMesh") or inst:IsA("SurfaceAppearance") or inst:IsA("Light")
+end
+
+Hub.graphicsSkipBranch = function(inst)
+    return inst:IsA("LuaSourceContainer") or Hub.protectInteractiveVisuals(inst)
 end
 
 Hub.graphicsWrite = function(state, inst, property, value)
     local ok, before = pcall(function() return inst[property] end)
     if not ok or before == value then return false end
     local record = state.saved[inst]
-    if not record then record = {} state.saved[inst] = record end
-    local previous = record[property]
+    local previous = record and record[property]
     local changed = pcall(function() inst[property] = value end)
-    if changed then record[property] = { before = previous and previous.before or before, applied = value } end
+    if changed then
+        if not record then record = {} state.saved[inst] = record end
+        local original = before
+        -- Keep the baseline while our override still owns the value. If the
+        -- game changed it, reapply takes a new baseline for later restoration.
+        if previous ~= nil and before == previous.applied then original = previous.before end
+        record[property] = { before = original, applied = value }
+    end
     return changed
 end
+
+Hub.reapplyGraphics = function()
+    local any = false
+    for _, state in ipairs({ vfxOptimizerState, Hub.potatoGraphics }) do
+        if state.enabled then
+            any = true
+            state.generation = state.generation + 1
+            state.processed = setmetatable({}, { __mode = "k" })
+            if state == Hub.potatoGraphics then Hub.applyLowDetailEnvironment() end
+        end
+    end
+    if any then Hub.startGraphicsUpdates() end
+    return any
+end
+
 
 Hub.restoreGraphics = function(state, generation)
     local slice = { at = os.clock(), count = 0 }
@@ -11278,18 +11309,22 @@ end
 
 Hub.applyGraphicsInstance = function(inst)
     if not inst.Parent or Hub.protectInteractiveVisuals(inst) then return end
-    if vfxOptimizerState.enabled and not vfxOptimizerState.processed[inst] then
+    if vfxOptimizerState.enabled and Hub.shouldStripVfxInstance(inst) and not vfxOptimizerState.processed[inst] then
         vfxOptimizerState.processed[inst] = true
         if Hub.shouldStripVfxInstance(inst) then
             if inst:IsA("Explosion") then
                 Hub.graphicsWrite(vfxOptimizerState, inst, "Visible", false)
             else
                 Hub.graphicsWrite(vfxOptimizerState, inst, "Enabled", false)
+                if inst:IsA("ParticleEmitter") then
+                    Hub.graphicsWrite(vfxOptimizerState, inst, "LocalTransparencyModifier", 1)
+                    pcall(function() inst:Clear() end)
+                end
             end
         end
     end
     local state = Hub.potatoGraphics
-    if not state.enabled or state.processed[inst] then return end
+    if not state.enabled or state.processed[inst] or not Hub.isLowDetailCandidate(inst) then return end
     state.processed[inst] = true
     if inst:IsA("BasePart") then
         Hub.graphicsWrite(state, inst, "Material", Enum.Material.SmoothPlastic)
@@ -11297,6 +11332,7 @@ Hub.applyGraphicsInstance = function(inst)
         Hub.graphicsWrite(state, inst, "CastShadow", false)
         if inst:IsA("MeshPart") then
             Hub.graphicsWrite(state, inst, "TextureID", "")
+            Hub.graphicsWrite(state, inst, "RenderFidelity", Enum.RenderFidelity.Performance)
         end
     elseif inst:IsA("Decal") or inst:IsA("Texture") then
         Hub.graphicsWrite(state, inst, "Transparency", 1)
@@ -11306,14 +11342,16 @@ Hub.applyGraphicsInstance = function(inst)
         for _, property in ipairs({ "ColorMap", "MetalnessMap", "NormalMap", "RoughnessMap" }) do
             Hub.graphicsWrite(state, inst, property, "")
         end
+    elseif inst:IsA("Light") then
+        Hub.graphicsWrite(state, inst, "Enabled", false)
     end
 end
 
 Hub.enqueueGraphicsInstance = function(inst)
     if not Runtime.alive or not (vfxOptimizerState.enabled or Hub.potatoGraphics.enabled) then return end
     -- Ignore scripts, remotes, UI, prompts, and physics/interaction components.
-    if not (inst:IsA("BasePart") or inst:IsA("Decal") or inst:IsA("Texture")
-        or inst:IsA("SpecialMesh") or inst:IsA("SurfaceAppearance") or Hub.shouldStripVfxInstance(inst)) then return end
+    if not ((vfxOptimizerState.enabled and Hub.shouldStripVfxInstance(inst))
+        or (Hub.potatoGraphics.enabled and Hub.isLowDetailCandidate(inst))) or Hub.graphicsSkipBranch(inst) then return end
     local queue = Hub.graphicsQueue
     if not queue.queued[inst] then
         queue.queued[inst] = true
@@ -11360,12 +11398,14 @@ Hub.seedGraphicsTree = function(root)
                 local parent = queue[head]
                 queue[head] = false
                 head = head + 1
-                if parent == root or parent:IsDescendantOf(root) then
+                if (parent == root or parent:IsDescendantOf(root)) and not Hub.graphicsSkipBranch(parent) then
                     for _, inst in ipairs(parent:GetChildren()) do
                         if not Runtime.alive or Hub.graphicsSeedJobs[root] ~= job
                             or not (vfxOptimizerState.enabled or Hub.potatoGraphics.enabled) then break end
-                        Hub.enqueueGraphicsInstance(inst)
-                        queue[#queue + 1] = inst
+                        if not Hub.graphicsSkipBranch(inst) then
+                            Hub.enqueueGraphicsInstance(inst)
+                            queue[#queue + 1] = inst
+                        end
                         Hub.workSlice(slice)
                     end
                 end
@@ -11417,19 +11457,9 @@ Hub.setVfxOptimizationEnabled = function(enable)
     return 0
 end
 
-Hub.setPotatoGraphicsEnabled = function(enable)
+Hub.applyLowDetailEnvironment = function()
     local state = Hub.potatoGraphics
-    state.enabled = enable == true
-    state.generation = state.generation + 1
-    state.processed = setmetatable({}, { __mode = "k" })
-    if not state.enabled then
-        Hub.stopGraphicsUpdatesIfUnused()
-        if Runtime.alive then
-            local generation = state.generation
-            task.spawn(function() Hub.restoreGraphics(state, generation) end)
-        else Hub.restoreGraphics(state, state.generation) end
-        return
-    end
+    if not state.enabled then return end
     Hub.graphicsWrite(state, Lighting, "GlobalShadows", false)
     Hub.graphicsWrite(state, Lighting, "EnvironmentDiffuseScale", 0)
     Hub.graphicsWrite(state, Lighting, "EnvironmentSpecularScale", 0)
@@ -11447,6 +11477,22 @@ Hub.setPotatoGraphicsEnabled = function(enable)
     pcall(function()
         Hub.graphicsWrite(state, settings().Rendering, "QualityLevel", Enum.QualityLevel.Level01)
     end)
+end
+
+Hub.setPotatoGraphicsEnabled = function(enable)
+    local state = Hub.potatoGraphics
+    state.enabled = enable == true
+    state.generation = state.generation + 1
+    state.processed = setmetatable({}, { __mode = "k" })
+    if not state.enabled then
+        Hub.stopGraphicsUpdatesIfUnused()
+        if Runtime.alive then
+            local generation = state.generation
+            task.spawn(function() Hub.restoreGraphics(state, generation) end)
+        else Hub.restoreGraphics(state, state.generation) end
+        return
+    end
+    Hub.applyLowDetailEnvironment()
     Hub.startGraphicsUpdates()
 end
 
@@ -11455,6 +11501,188 @@ local function clearActiveVfxNow()
 end
 
 -- ============================================================================
+-- BEGIN NATIVE VISUAL ADAPTER
+do
+local newNativeVisuals = (function()
+-- Pure native visual-preference controller; no initialization writes or cached binding.
+-- alive/current/owner are synchronous guards. load/read/apply may yield or throw.
+-- apply is a plain function; nil is normal for ClientSettingsService.Set.
+-- "applied" means the client mirror matched, never a server acknowledgement.
+local function newNativeVisuals(ports)
+    local ids = {"Graphics", "OwnEffects", "OtherPlayersEffects", "ScreenEffects", "DamageNumbers"}
+    local allowed = {
+        Graphics = {Auto = true, Low = true, High = true},
+        OwnEffects = "boolean",
+        OtherPlayersEffects = "boolean",
+        ScreenEffects = {All = true, Mine = true, Off = true},
+        DamageNumbers = {All = true, Mine = true, Off = true},
+    }
+    local low = {Graphics = "Low", OwnEffects = false, OtherPlayersEffects = false, ScreenEffects = "Off", DamageNumbers = "Off"}
+    local C = {}
+
+    local function valid(id, value)
+        if type(id) ~= "string" or allowed[id] == nil then return false, "invalid_id" end
+        local rule = allowed[id]
+        if rule == "boolean" then
+            if type(value) ~= "boolean" then return false, "invalid_value" end
+        elseif type(value) ~= "string" or rule[value] ~= true then
+            return false, "invalid_value"
+        end
+        return true
+    end
+
+    local function active(owner, binding)
+        local ok, live = pcall(ports.alive)
+        if not ok or live ~= true then return false, "cancelled" end
+        if owner ~= nil then
+            local owned, current = pcall(owner)
+            if not owned or current ~= true then return false, "cancelled" end
+        end
+        if binding ~= nil then
+            local checked, current = pcall(ports.current, binding)
+            if not checked or current ~= true then return false, "stale" end
+        end
+        return true
+    end
+
+    local function read(binding, owner)
+        local live, reason = active(owner, binding)
+        if not live then return nil, reason end
+        local ok, values, ready = pcall(ports.read, binding)
+        live, reason = active(owner, binding)
+        if not live then return nil, reason end
+        if not ok then return nil, "read_error" end
+        if ready ~= true then return nil, "not_ready" end
+        if type(values) ~= "table" then return nil, "invalid_values" end
+        local snapshot = {}
+        for _, id in ipairs(ids) do
+            local value = rawget(values, id)
+            if not valid(id, value) then return nil, "invalid_values" end
+            snapshot[id] = value
+        end
+        return snapshot
+    end
+
+    local function fresh(owner, pinned)
+        local live, reason = active(owner, pinned)
+        if not live then return nil, reason end
+        local ok, binding, unavailable = pcall(ports.load, owner)
+        live, reason = active(owner, pinned)
+        if not live then return nil, reason end
+        if not ok then return nil, "load_error" end
+        if binding == nil then return nil, type(unavailable) == "string" and unavailable or "unavailable" end
+        if pinned ~= nil and binding ~= pinned then return nil, "stale" end
+        local values
+        values, reason = read(binding, owner)
+        return values, reason, binding
+    end
+
+    local function set(id, value, owner, pinned)
+        -- Validate before touching any port, including liveness guards.
+        local accepted, reason = valid(id, value)
+        if not accepted then return false, reason end
+        local values, binding
+        values, reason, binding = fresh(owner, pinned)
+        if not values then return false, reason end
+        if values[id] == value then return true, "unchanged", values, binding end
+        local live
+        live, reason = active(owner, binding)
+        if not live then return false, reason end
+        local ok, result = pcall(ports.apply, binding, id, value)
+        live, reason = active(owner, binding)
+        if not live then return false, reason end
+        if not ok or result == false then return false, "apply_error" end
+        values, reason = read(binding, owner)
+        if not values then return false, reason end
+        return true, values[id] == value and "applied" or "pending", values, binding
+    end
+
+    function C:refresh(owner)
+        local values, reason = fresh(owner)
+        return values, values and "read_ok" or reason
+    end
+
+    function C:set(id, value, owner)
+        local ok, status, values = set(id, value, owner)
+        return ok, status, values
+    end
+
+    function C:preset(owner)
+        local pinned, latest, wrote = nil, nil, false
+        for _, id in ipairs(ids) do
+            local ok, status, values, binding = set(id, low[id], owner, pinned)
+            if not ok then return false, status, values end
+            pinned, latest = binding, values
+            wrote = wrote or status ~= "unchanged"
+        end
+        for _, id in ipairs(ids) do
+            if latest[id] ~= low[id] then return true, "pending", latest end
+        end
+        return true, wrote and "applied" or "unchanged", latest
+    end
+
+    return C
+end
+return newNativeVisuals
+
+end)()
+
+Hub.nativeVisualBindingCurrent = function(binding)
+    if type(binding) ~= "table" then return false end
+    local client = ReplicatedStorage:FindFirstChild("Client")
+    local services = client and client:FindFirstChild("services")
+    local packages = ReplicatedStorage:FindFirstChild("Packages")
+    return client == binding.client and services == binding.services and packages == binding.packages
+        and services and services:FindFirstChild("ClientSettingsService") == binding.source
+        and packages and packages:FindFirstChild("Fusion") == binding.fusionSource
+        and binding.source.Parent == services and binding.fusionSource.Parent == packages
+        and binding.service.Set == binding.setter and binding.service.Values == binding.values
+        and binding.service.Ready == binding.ready and binding.fusion.peek == binding.peek
+end
+
+Hub.loadNativeVisualBinding = function(owner)
+    local function current() return Runtime.alive and (not owner or owner()) end
+    if not current() then return nil, "cancelled" end
+    local client = ReplicatedStorage:FindFirstChild("Client")
+    local services = client and client:FindFirstChild("services")
+    local packages = ReplicatedStorage:FindFirstChild("Packages")
+    local source = services and services:FindFirstChild("ClientSettingsService")
+    local fusionSource = packages and packages:FindFirstChild("Fusion")
+    if not source or not fusionSource or not source:IsA("ModuleScript") or not fusionSource:IsA("ModuleScript") then
+        Hub.nativeVisualBinding = nil
+        return nil, "unavailable"
+    end
+    local binding = Hub.nativeVisualBinding
+    if binding and Hub.nativeVisualBindingCurrent(binding) then return binding end
+    local service = safeRequire(source)
+    if not current() then return nil, "cancelled" end
+    local fusion = safeRequire(fusionSource)
+    if not current() or ReplicatedStorage:FindFirstChild("Client") ~= client
+        or client:FindFirstChild("services") ~= services or ReplicatedStorage:FindFirstChild("Packages") ~= packages
+        or services:FindFirstChild("ClientSettingsService") ~= source or packages:FindFirstChild("Fusion") ~= fusionSource then
+        return nil, "stale"
+    end
+    if type(service) ~= "table" or type(service.Set) ~= "function" or service.Values == nil or service.Ready == nil
+        or type(fusion) ~= "table" or type(fusion.peek) ~= "function" then return nil, "unavailable" end
+    binding = { client = client, services = services, packages = packages, source = source, fusionSource = fusionSource,
+        service = service, setter = service.Set, values = service.Values, ready = service.Ready,
+        fusion = fusion, peek = fusion.peek }
+    if not Hub.nativeVisualBindingCurrent(binding) then return nil, "stale" end
+    Hub.nativeVisualBinding = binding
+    return binding
+end
+
+Hub.nativeVisuals = newNativeVisuals({
+    alive = function() return Runtime.alive end,
+    load = function(owner) return Hub.loadNativeVisualBinding(owner) end,
+    current = function(binding) return Hub.nativeVisualBindingCurrent(binding) end,
+    read = function(binding) return binding.peek(binding.values), binding.peek(binding.ready) == true end,
+    apply = function(binding, id, value) return binding.setter(id, value) end,
+})
+end
+-- END NATIVE VISUAL ADAPTER
+
+
 -- UI STYLING MASTERPIECE (GRAINIENT + ANIMATE-UI + TRANSITIONS + BKLIT)
 -- ============================================================================
 local UI_FONT_FAMILIES = {
@@ -14480,13 +14708,108 @@ Hub.debugLog = function(tag, text)
     return line
 end
 
+-- BEGIN NATIVE VISUAL CONTROLS
+Hub.buildNativeVisualControls = function(tab)
+    local specs = {
+        { id = "Graphics", title = T("Graficos do Jogo", "Game Graphics"), choices = {"Auto", "Low", "High"}, fallback = "Auto" },
+        { id = "OwnEffects", title = T("Efeitos da Minha Equipe", "My Squad Effects"), fallback = true },
+        { id = "OtherPlayersEffects", title = T("Efeitos de Outros Jogadores", "Other Players' Effects"), fallback = true },
+        { id = "ScreenEffects", title = T("Efeitos de Tela do Jogo", "Game Screen Effects"), choices = {"All", "Mine", "Off"}, fallback = "Mine" },
+        { id = "DamageNumbers", title = T("Numeros de Dano", "Damage Numbers"), choices = {"All", "Mine", "Off"}, fallback = "All" },
+    }
+    local mounted, syncing = false, false
+    local function owner() return Runtime.alive end
+    local initial, status = Hub.nativeVisuals:refresh(owner)
+    if not Runtime.alive then return end
+    local lastValues = {}
+    for _, spec in ipairs(specs) do
+        local value = initial and initial[spec.id]
+        if value == nil then value = spec.fallback end
+        lastValues[spec.id] = value
+    end
+    addHubSection(tab, T("Preferencias Visuais do Jogo", "Game Visual Preferences"))
+    UI.NativeVisualStatus = addHubControl(tab, "AddParagraph", {
+        Title = T("Configuracoes Nativas", "Native Settings"),
+        Content = T("As escolhas abaixo usam as preferencias salvas pelo jogo. Refresh atualiza os valores.", "These controls use the game's saved preferences. Refresh reads the current values."),
+    })
+    local function message(code)
+        if code == "read_ok" then return L("Preferencias visuais do jogo carregadas.", "Game visual preferences loaded.") end
+        if code == "applied" then return L("Mudanca refletida nas configuracoes do cliente.", "Change reflected in the game's client settings.") end
+        if code == "unchanged" then return L("O jogo ja usa essa configuracao.", "The game already uses that setting.") end
+        if code == "pending" then return L("Aguardando o jogo atualizar; use Refresh para conferir.", "Waiting for the game to update; use Refresh to check.") end
+        if code == "cancelled" or code == "stale" then return L("O jogo mudou; atualize as preferencias visuais.", "The game changed; refresh visual preferences.") end
+        if code == "apply_error" then return L("Nao foi possivel aplicar; atualize antes de tentar novamente.", "Could not apply the setting; refresh before trying again.") end
+        return L("Preferencias indisponiveis; atualize depois que o jogo carregar.", "Game preferences are unavailable; refresh after the game loads.")
+    end
+    local function show(code)
+        if Runtime.alive then
+            pcall(UI.NativeVisualStatus.SetDesc, UI.NativeVisualStatus, message(code) .. "\n"
+                .. L("Escolhas salvas pelo jogo. Refresh atualiza apos usar o menu do jogo.", "These choices are saved by the game. Refresh after using its Settings menu."))
+        end
+    end
+    local function sync(values)
+        if not values or not Runtime.alive then return end
+        syncing = true
+        local ok = pcall(function()
+            for _, spec in ipairs(specs) do
+                local control = UI["NativeVisual" .. spec.id]
+                if control and control.Value ~= values[spec.id] then control:SetValue(values[spec.id]) end
+            end
+        end)
+        syncing = false
+        if ok then lastValues = table.clone(values) end
+    end
+    for _, spec in ipairs(specs) do
+        local id = spec.id
+        local controlId = "NativeVisual" .. id
+        Hub.settingsExcluded[controlId] = true
+        local config = { Title = spec.title, Default = lastValues[id] }
+        if spec.choices then config.Values = spec.choices; config.Multi = false end
+        local control = addHubControl(tab, spec.choices and "AddDropdown" or "AddToggle", controlId, config)
+        UI[controlId] = control
+        control:OnChanged(function(value)
+            if not mounted or syncing or not Runtime.alive then return end
+            local ok, code, values = Hub.nativeVisuals:set(id, value, owner)
+            if not Runtime.alive then return end
+            if not values then values = Hub.nativeVisuals:refresh(owner) end
+            sync(values or lastValues)
+            show(code)
+        end)
+    end
+    Hub.refreshNativeVisualControls = function()
+        local values, code = Hub.nativeVisuals:refresh(owner)
+        sync(values);show(code)
+        return values ~= nil
+    end
+    Hub.applyNativeVisualPreset = function()
+        local ok, code, values = Hub.nativeVisuals:preset(owner)
+        if not values then values = Hub.nativeVisuals:refresh(owner) end
+        sync(values or lastValues);show(code)
+        return ok
+    end
+    addHubControl(tab, "AddButton", {
+        Title = T("Aplicar Efeitos Minimos do Jogo", "Apply Game Low-Effects Preset"),
+        Description = T("Salva Graphics Low, efeitos de equipes Off e numeros/flashes Off nas preferencias do jogo.", "Uses the game's saved preferences: Graphics Low, squad effects Off, damage numbers and screen effects Off."),
+        Callback = Hub.applyNativeVisualPreset,
+    })
+    addHubControl(tab, "AddButton", {
+        Title = T("Atualizar Preferencias do Jogo", "Refresh Game Visual Preferences"),
+        Callback = Hub.refreshNativeVisualControls,
+    })
+    mounted = true
+    show(initial and "read_ok" or status)
+end
+-- END NATIVE VISUAL CONTROLS
+
+
 Hub.buildVisualsTab = function()
     Hub.allowDescriptions = true
+    Hub.buildNativeVisualControls(Tabs.Visuals)
     addHubSection(Tabs.Visuals, T("Gráficos & Desempenho", "Graphics & Performance"))
 
     UI.OpRemoveVfxToggle = addHubControl(Tabs.Visuals, "AddToggle", "OpRemoveVfxToggle", {
         Title = T("Remover VFX & Partículas", "Remove VFX & Particles"),
-        Description = T("Reduz efeitos decorativos sem alterar câmera, diálogos, portais ou configurações do servidor.", "Reduces decorative effects without changing cameras, dialogue, portals, or server settings."),
+        Description = T("Reduz particulas e pos-processamento decorativo. Preserva personagens, prompts e portais; use as preferencias nativas para efeitos de equipes.", "Reduces decorative particles and post processing. Protects characters, prompts and portals; use native preferences for squad effects."),
         Default = false
     })
 
@@ -14504,8 +14827,8 @@ Hub.buildVisualsTab = function()
     end)
 
     UI.PotatoGraphicsToggle = addHubControl(Tabs.Visuals, "AddToggle", "PotatoGraphicsMode", {
-        Title = T("Gráfico de Batata (Otimizar)", "Potato Graphics (Optimize)"),
-        Description = T("Qualidade mínima, materiais simples, sem texturas decorativas e sombras. Preserva NPCs, prompts e portais; restaura ao desligar.", "Minimum quality, simple materials, no decorative textures or shadows. Preserves NPCs, prompts and portals; restores when disabled."),
+        Title = T("Modo de Baixo Detalhe", "Low Detail Mode"),
+        Description = T("Simplifica materiais e malhas, texturas, sombras e luzes decorativas. Restaura propriedades ao desligar.", "Simplifies materials, mesh detail, textures, shadows and decorative lights. Restores owned properties when disabled."),
         Default = false,
     })
     UI.PotatoGraphicsToggle:OnChanged(function()
@@ -14514,16 +14837,26 @@ Hub.buildVisualsTab = function()
     end)
 
     addHubControl(Tabs.Visuals, "AddButton", {
-        Title = T("Reaplicar Redução de VFX", "Reapply VFX Reduction"),
-        Description = T("Limpa partículas e efeitos do mapa agora.", "Clears map particles and effects now."),
+        Title = T("Reaplicar Modos Visuais Ativos", "Reapply Active Visual Modes"),
+        Description = T("Ativa a reducao de VFX e reavalia os modos locais ativos em pequenos lotes.", "Enables VFX reduction and reapplies active local modes in small batches."),
         Callback = function()
-            if not UI.OpRemoveVfxToggle.Value then UI.OpRemoveVfxToggle:SetValue(true) else clearActiveVfxNow() end
+            if not UI.OpRemoveVfxToggle.Value then UI.OpRemoveVfxToggle:SetValue(true) end
+            Hub.reapplyGraphics()
             Fluent:Notify({
                 Title = L("Limpeza de VFX", "VFX Cleanup"),
                 Content = L("Redução de VFX sendo reaplicada em lotes.", "Reapplying VFX reduction in batches."),
                 Duration = 4
             })
         end
+    })
+
+    addHubControl(Tabs.Visuals, "AddButton", {
+        Title = T("Restaurar Visuais Locais", "Restore Local Visuals"),
+        Description = T("Desliga os dois modos locais e restaura as propriedades que eles controlam.", "Disables the two local modes and restores the properties they still control."),
+        Callback = function()
+            UI.OpRemoveVfxToggle:SetValue(false)
+            UI.PotatoGraphicsToggle:SetValue(false)
+        end,
     })
 
     addHubSection(Tabs.Visuals, T("Limitador de FPS", "FPS Limiter"))
