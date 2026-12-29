@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Glass Boons, Champion Search and Dungeon Priority fix10. Run the complete bundle.
+-- Cosmic Hub v7.8.16 Combat Readiness, Tower Rewards and B Dungeon fix11. Run the complete bundle.
 -- BEGIN COSMIC PRESENTS FIX3 UPGRADE
 do
     if game.GameId ~= 10778033190 then return end
@@ -170,7 +170,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_ui_search_fix10_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_combat_tower_fix11_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -7534,6 +7534,67 @@ Hub.towerStatus = function(text)
     setParagraphText(UI.towerStatusParagraph, text)
 end
 
+-- BEGIN TOWER REWARD POLICY
+Hub.shouldSkipElementalTowerRewards = function(context)
+    return context and context.kind == "elemental"
+        and UI.TowerSkipElementalRewardsToggle and UI.TowerSkipElementalRewardsToggle.Value == true or false
+end
+
+Hub.towerSkipStopPending = function()
+    local stop = Hub.towerStopAfterRun
+    return stop and stop.reason == "skip_rewards" and stop.waitingLobby == true
+        and stop.generation == CombatState.generation
+        and UI.TowerSkipElementalRewardsToggle and UI.TowerSkipElementalRewardsToggle.Value == true or false
+end
+
+Hub.tickTowerSkipRewards = function(context, snapshot, result, owner, rewardOwner, flow, generation)
+    local function current()
+        return owner() and rewardOwner() and Hub.shouldSkipElementalTowerRewards(Hub.towerContext())
+            and Hub.towerResult == result and Hub.towerSnapshotMatches(Hub.towerContext(), Hub.towerSnapshot)
+            and Hub.towerSnapshot.runId == snapshot.runId and result.runId == snapshot.runId
+            and Hub.towerSnapshot.status ~= "ongoing" and Hub.towerSnapshot.status ~= "active"
+            and Hub.towerSnapshot.status ~= "in_progress"
+    end
+    if not current() then return false end
+    local job = Hub.towerNativeJob
+    if job then
+        if job.thread and coroutine.status(job.thread) == "dead" then Hub.towerNativeJob = nil
+        else Hub.towerStatus(L("Aguardando pedido anterior antes de sair...", "Waiting for the existing Tower request before leaving...")) return false end
+    end
+    local stop = Hub.towerStopAfterRun
+    if not stop or stop.runId ~= snapshot.runId or stop.generation ~= generation then
+        stop = { generation = generation, kind = "elemental", runId = snapshot.runId }
+        Hub.towerStopAfterRun = stop
+    end
+    stop.reason, stop.waitingLobby = "skip_rewards", true
+    local function retireUnusedStop()
+        local arrived = getCurrentMapId() == "lobby"
+            and (getCurrentGamemodeId() == "overworld" or getCurrentGamemodeId() == "lobby")
+        if not arrived and Hub.towerStopAfterRun == stop then
+            Hub.towerStopAfterRun = nil
+            -- A native run/status change does not edit a UI setting. Correct
+            -- any OFF snapshot written before the cancelled departure yielded.
+            Hub.autoSettingsRevision = (Hub.autoSettingsRevision or 0) + 1
+            if Hub.queueSettingsSave then Hub.queueSettingsSave() end
+        end
+    end
+    -- Persist Auto Tower OFF for a possible cross-place arrival without retiring
+    -- the current guarded departure owner before its request is dispatched.
+    local saved = not Hub.savingPreferences and Hub.savePersistentTogglesState()
+    if not current() then retireUnusedStop() return false end
+    if saved ~= true then
+        Hub.towerStatus(L("Aguardando salvar a parada no lobby...", "Waiting to save the Tower lobby stop..."))
+        return false
+    end
+    flow.continuedRun, flow.continuedAt = snapshot.runId, os.clock()
+    Hub.towerStatus(L("Voltando ao lobby sem pedir resgate...", "Returning to lobby without requesting a reward claim..."))
+    local sent = Hub.sendMatchResultsLeave(current)
+    if not current() then retireUnusedStop() end
+    return sent == true
+end
+-- END TOWER REWARD POLICY
+
+
 Hub.launchTowerJob = function(state, owner, remoteName, argument, onReturn, responseOwner, onNoDispatch)
     local previous = Hub.towerNativeJob
     if previous then
@@ -7567,7 +7628,7 @@ Hub.launchTowerJob = function(state, owner, remoteName, argument, onReturn, resp
 end
 
 Hub.tickTowerClaim = function(result, owner, flow, dispatchOwner)
-    if not owner() or Hub.towerResult ~= result then return false end
+    if not owner() or Hub.towerResult ~= result or Hub.shouldSkipElementalTowerRewards(Hub.towerContext()) then return false end
     local claim = result.claim
     if type(claim) ~= "table" then return false end
     if claim.claimed == true then return true end
@@ -7575,7 +7636,7 @@ Hub.tickTowerClaim = function(result, owner, flow, dispatchOwner)
     if flow.claimError then Hub.towerStatus(tostring(flow.claimError)) return false end
     if flow.claimRequestedRun ~= result.runId and os.clock() >= (flow.nextClaimAt or 0) then
         local function current() return owner() and Hub.towerResult == result and result.claim == claim end
-        local function ready() return current() and (not dispatchOwner or dispatchOwner()) end
+        local function ready() return current() and not Hub.shouldSkipElementalTowerRewards(Hub.towerContext()) and (not dispatchOwner or dispatchOwner()) end
         flow.claimRequestedRun = result.runId
         local started = Hub.launchTowerJob(flow, ready, "Tower_Claim", result.runId, function(ok, response)
             -- The native service uses exactly this response contract. Only a
@@ -7655,6 +7716,10 @@ Hub.tickTowerFlow = function(_, generation)
             end
             if flow.continuedRun == snapshot.runId and os.clock() - (flow.continuedAt or 0) < 3 then
                 Hub.towerStatus(L("Aguardando nova tentativa...", "Waiting for the next run...")) return false
+            end
+            if Hub.shouldSkipElementalTowerRewards(context) then
+                Hub.tickTowerSkipRewards(context, snapshot, result, current, rewardOwner, flow, generation)
+                return false
             end
             if result.claim and result.claim.claimed ~= true and result.claim.block == "no_floors" then
                 if sendMatchResultsReplay(rewardOwner) and rewardOwner() then flow.continuedRun, flow.continuedAt = snapshot.runId, os.clock() end
@@ -7766,7 +7831,13 @@ Hub.consumeTowerStop = function(generation, selected)
         or (getCurrentGamemodeId() ~= "overworld" and getCurrentGamemodeId() ~= "lobby") then return false end
     Hub.towerStopAfterRun = nil
     UI.AutoTowerToggle:SetValue(false)
+    if Runtime.alive and not UI.AutoTowerToggle.Value then
+        if stop.reason == "skip_rewards" then
+            Hub.towerStatus(L("Voltou ao lobby; Auto Torre parado (pular resgate).", "Returned to lobby; Auto Tower stopped (Skip Elemental Rewards)."))
+        else
     if Runtime.alive and not UI.AutoTowerToggle.Value then Hub.towerStatus(L("Limite concluído; recompensas resgatadas. Parado no lobby.", "Floor limit completed; rewards claimed. Stopped in the lobby.")) end
+        end
+    end
     return true
 end
 
@@ -8751,6 +8822,7 @@ Hub.ecsDiagnostics = function()
         .. " autoattackAge=" .. age(CombatState.autoAttackAttempt and CombatState.autoAttackAttempt.at)
         .. " enabled=unknown")
     local callback = Hub.lastCombatCallback
+    line("ability readiness: " .. tostring(Hub.abilityReadinessStatus or "not sampled"))
     line("callback: mode=" .. tostring(callback and callback.mode or "none")
         .. " value=" .. tostring(callback and callback.value or false)
         .. " age=" .. age(callback and callback.at))
@@ -8785,6 +8857,11 @@ Hub.isCandidateBetter = function(cand, best, priorityMode)
     if cand.rank ~= best.rank then
         return cand.rank < best.rank
     end
+
+    -- Keep nearest-pack continuity within the same eligibility rank.
+    local preferred = cand.preferredNearest == true
+    local bestPreferred = best.preferredNearest == true
+    if preferred ~= bestPreferred then return preferred end
 
     -- priorityMode pode ser string (single) ou lista ordenada (Multi).
     local modes = type(priorityMode) == "table" and priorityMode or { priorityMode }
@@ -8859,9 +8936,6 @@ local function findNextEnemy(targetNameOrNil, priorityMode, skipImmune, skipShie
             if shielded then rank += 2 end
 
             local onlyNearest = (type(priorityMode) == "table" and #priorityMode == 1 and priorityMode[1] == "Nearest") or (priorityMode == "Nearest")
-            if onlyNearest and preferredPackId ~= nil and packSid == preferredPackId then
-                rank = rank - 10
-            end
 
             local hp = Components.CurrentHealth and ecsGet(ent, Components.CurrentHealth) or math.huge
             if type(hp) ~= "number" then
@@ -8871,6 +8945,7 @@ local function findNextEnemy(targetNameOrNil, priorityMode, skipImmune, skipShie
             local cand = {
                 ent = ent,
                 rank = rank,
+                preferredNearest = onlyNearest and preferredPackId ~= nil and packSid == preferredPackId,
                 dist = myRoot and (pos - myRoot.Position).Magnitude or 0,
                 hp = hp,
                 isBoss = Hub.isEcsEnemyBoss(ent),
@@ -10348,6 +10423,54 @@ Hub.isAbilityOnCooldown = function(ent)
     return false
 end
 
+-- BEGIN NATIVE ABILITY ELIGIBILITY
+Hub.nativeAbilityBindingCurrent = function(binding)
+    if type(binding) ~= "table" then return false end
+    local client = ReplicatedStorage:FindFirstChild("Client")
+    local services = client and client:FindFirstChild("services")
+    return client == binding.client and services == binding.services
+        and services and services:FindFirstChild("ClientUnitOrderService") == binding.source
+        and binding.source.Parent == services and binding.source:IsA("ModuleScript")
+        and type(binding.service) == "table" and binding.service.AbilityReady == binding.ready
+end
+
+Hub.nativeAbilityReady = function(uid, owner)
+    local function current() return Runtime.alive and (not owner or owner()) end
+    if not current() then return false, "cancelled" end
+    local client = ReplicatedStorage:FindFirstChild("Client")
+    local services = client and client:FindFirstChild("services")
+    local source = services and services:FindFirstChild("ClientUnitOrderService")
+    if not source or not source:IsA("ModuleScript") then
+        Hub.abilityReadyBinding = nil
+        Hub.abilityReadinessStatus = "native readiness unavailable"
+        return nil, "unavailable"
+    end
+    local binding = Hub.abilityReadyBinding
+    if not binding or not Hub.nativeAbilityBindingCurrent(binding) then
+        local service = safeRequire(source)
+        if not current() or ReplicatedStorage:FindFirstChild("Client") ~= client
+            or client:FindFirstChild("services") ~= services
+            or services:FindFirstChild("ClientUnitOrderService") ~= source or source.Parent ~= services then
+            return false, "changed"
+        end
+        if type(service) ~= "table" or type(service.AbilityReady) ~= "function" then
+            Hub.abilityReadyBinding = nil
+            Hub.abilityReadinessStatus = "native readiness unavailable"
+            return nil, "unavailable"
+        end
+        binding = { client = client, services = services, source = source, service = service, ready = service.AbilityReady }
+        Hub.abilityReadyBinding = binding
+    end
+    if not current() or not Hub.nativeAbilityBindingCurrent(binding) then return false, "changed" end
+    local ok, ready = pcall(binding.ready, uid)
+    if not current() or not Hub.nativeAbilityBindingCurrent(binding) then return false, "changed" end
+    Hub.abilityReadinessStatus = not ok and "native readiness error"
+        or ready == true and "native ready" or "waiting for native ability eligibility"
+    return ok and ready == true, ok and (ready == true and "ready" or "blocked") or "error", binding
+end
+-- END NATIVE ABILITY ELIGIBILITY
+
+
 local lastAbilityCastByUid = {}
 Hub.lastAbilityCastByUid = lastAbilityCastByUid
 
@@ -10369,54 +10492,42 @@ local function tryCastChampionAbilities(forceBurst, stillCurrent)
     end
     if not current() then return 0 end
     local abilityRemote = getNetworkRemote(Config.Remotes.UseChampionAbility)
-    if not abilityRemote or not abilityRemote:IsA("RemoteEvent") or not current() then
-        return 0
-    end
-    local now = os.clock()
+    if not abilityRemote or not abilityRemote:IsA("RemoteEvent") or not current() then return 0 end
     local interval = forceBurst and Config.OpBurstInterval or Config.AbilityCastInterval
-    local fired = 0
-    local seenUid = {}
+    local fired, seenUid = 0, {}
+    local experimental = UI.OpBypassAbilityLockoutToggle and UI.OpBypassAbilityLockoutToggle.Value == true
+
+    local function attempt(uid)
+        if not current() or os.clock() - (lastAbilityCastByUid[uid] or 0) < interval then return end
+        local binding
+        if not experimental then
+            local ready, _, nativeBinding = Hub.nativeAbilityReady(uid, current)
+            if ready == false or not current() then return end
+            binding = nativeBinding
+        end
+        local ok, sent = pcall(function()
+            local fire = abilityRemote.FireServer
+            if not current() or (binding and not Hub.nativeAbilityBindingCurrent(binding)) then return false end
+            lastAbilityCastByUid[uid] = os.clock()
+            fire(abilityRemote, uid)
+            return true
+        end)
+        if ok and sent then fired += 1 end
+    end
 
     for _, ch in ipairs(getOwnedChampions()) do
         if not current() then return fired end
         if ch.uid then seenUid[ch.uid] = true end
-        if ch.uid and not ch.isKO and (forceBurst or not Hub.isAbilityOnCooldown(ch.ent)) then
-            local lastT = lastAbilityCastByUid[ch.uid] or 0
-            if (now - lastT) >= interval then
-                if not current() then return fired end
-                local ok, sent = pcall(function()
-                    local fire = abilityRemote.FireServer
-                    if not current() then return false end
-                    lastAbilityCastByUid[ch.uid] = now
-                    fire(abilityRemote, ch.uid)
-                    return true
-                end)
-                if ok and sent then fired = fired + 1 end
-            end
-        end
+        if ch.uid and not ch.isKO and (forceBurst or not Hub.isAbilityOnCooldown(ch.ent)) then attempt(ch.uid) end
     end
-
     for _, uid in ipairs(liveStoreState.equippedChampionUIDs) do
         if not current() then return fired end
-        if not seenUid[uid] and Hub.championUIDAllowed(uid) then
-            local lastT = lastAbilityCastByUid[uid] or 0
-            if (now - lastT) >= interval then
-                if not current() then return fired end
-                local ok, sent = pcall(function()
-                    local fire = abilityRemote.FireServer
-                    if not current() then return false end
-                    lastAbilityCastByUid[uid] = now
-                    fire(abilityRemote, uid)
-                    return true
-                end)
-                if ok and sent then fired = fired + 1 end
-            end
-        end
+        if not seenUid[uid] and Hub.championUIDAllowed(uid) then attempt(uid) end
     end
-
     if fired > 0 and Hub.markRaidCombatActivity then Hub.markRaidCombatActivity() end
     return fired
 end
+
 
 Hub.syncDropClaimMap = function()
     local map = workspace:GetAttribute("MapId")
@@ -11899,6 +12010,7 @@ Hub.captureRegisteredSettings = function()
         local desired = Hub.pendingSettingsControls[id] or Hub.pendingSettingsActivations[id]
         if desired then entry = table.clone(desired); if type(entry.value) == "table" then entry.value = table.clone(entry.value) end end
         if type(entry.bannerIds)=="table"then entry.bannerIds=table.clone(entry.bannerIds)end
+        if id == "AutoTower" and Hub.towerSkipStopPending and Hub.towerSkipStopPending() then entry.value = false end
         if Hub.validateRegisteredSettings({ [id] = entry }) then snapshot[id] = entry end
     end
     return snapshot
@@ -11952,6 +12064,7 @@ Hub.settingsActivationReady = function(id)
     if id == "AutoTower" then
         return not Hub.pendingSettingsControls.TowerKindSelect
             and not Hub.pendingSettingsControls.TowerTargetPrioritySelect
+            and not Hub.pendingSettingsControls.TowerSkipElementalRewards
             and not Hub.pendingSettingsControls.TowerAutoForfeit and not Hub.pendingSettingsControls.TowerForfeitFloor
             and Hub.getSelectedTowerKind and Hub.getSelectedTowerKind() ~= nil
     end
@@ -12086,7 +12199,7 @@ end
 
 local function addHubControl(tab, method, idOrConfig, config)
     local original = config or idOrConfig
-    if not Hub.allowDescriptions and original.Description ~= nil then
+    if not Hub.allowDescriptions and idOrConfig ~= "TowerSkipElementalRewards" and idOrConfig ~= "TowerForfeitFloor" and original.Description ~= nil then
         original = table.clone(original)
         original.Description = nil
     end
@@ -13141,13 +13254,18 @@ Hub.buildTowerTab = function()
         Default = 1,
     })
     localizeChoices(UI.TowerPriorityDropdown, RAID_PRIORITY_CHOICES)
+    UI.TowerSkipElementalRewardsToggle = addHubControl(Tabs.Tower, "AddToggle", "TowerSkipElementalRewards", {
+        Title = T("Pular Recompensas Elementais", "Skip Elemental Rewards"),
+        Default = false,
+        Description = T("Somente Elemental: sai dos resultados sem pedir resgate e para Auto Torre no lobby. Ignora recompensas nao resgatadas.", "Elemental only: leave results without requesting a claim and stop Auto Tower in the lobby. Skips unclaimed rewards."),
+    })
     UI.TowerAutoForfeitToggle = addHubControl(Tabs.Tower, "AddToggle", "TowerAutoForfeit", {
         Title = T("Auto Desistir (Elemental)", "Auto Forfeit (Elemental)"),
         Default = false,
     })
     UI.TowerForfeitFloorInput = addHubControl(Tabs.Tower, "AddInput", "TowerForfeitFloor", {
         Title = T("Andar de Desistência Elemental", "Elemental Forfeit Floor"),
-        Description = T("Conclui este andar, desiste, resgata e para no lobby.", "Clear this floor, forfeit, claim, then stop in the lobby."),
+        Description = T("Conclui este andar e desiste; segue a opcao de recompensas antes de parar no lobby.", "Clear this floor and forfeit; the reward policy applies before stopping in the lobby."),
         Default = "20",
         Numeric = true,
         Finished = true,
@@ -13197,7 +13315,7 @@ do
  })
  UI.DungeonRedGateRepeatToggle=addHubControl(Tabs.Dungeon,'AddToggle','DungeonRedGateRepeat',{
   Title=T('Desistir e Repetir sem Red Gate','Forfeit & Repeat if No Red Gate'),Default=false,
-  Description=T('A/S: sai sem Red Gate. Após vitória, sempre volta à Champion City e abre outro portal, mantendo Auto Dungeon ON.','A/S: leaves without a Red Gate. After victory, always returns to Champion City and opens another portal, keeping Auto Dungeon ON.'),
+  Description=T('B/A/S: sai sem Red Gate. Após vitória, sempre volta à Champion City e abre outro portal, mantendo Auto Dungeon ON.','B/A/S: leaves without a Red Gate. After victory, always returns to Champion City and opens another portal, keeping Auto Dungeon ON.'),
  })
  local changingEndAction=false
  local function exclusive(chosen)
@@ -22306,19 +22424,19 @@ function J.validate(r,userId)
  elseif r.runId~=nil or r.activityId~=nil or r.startedAt~=nil or r.fullClear or r.bossFocused then return nil end
  local rejected=r.phase=='rejecting'or r.phase=='rejected'
  if rejected then
-  local normal=r.rank=='A'and 25 or r.rank=='S'and 30 or nil
+  local normal=r.rank=='B'and 20 or r.rank=='A'and 25 or r.rank=='S'and 30 or nil
   if not normal or r.rejectRooms~=normal or r.rejectSent~=true or r.redGateConfirmed==true
    or(r.outcome~=nil and r.outcome~='defeat')or r.retrySent or r.returnSent or r.exitSent then return nil end
  elseif r.rejectSent or r.rejectRooms~=nil then return nil
  elseif phase>=6 then
   if r.outcome~='victory'and r.outcome~='defeat'then return nil end
  elseif r.outcome~=nil then return nil end
- if r.redGateConfirmed and(phase<5 or(r.rank~='A'and r.rank~='S'))then return nil end
+ if r.redGateConfirmed and(phase<5 or(r.rank~='B'and r.rank~='A'and r.rank~='S'))then return nil end
  if r.retrySent and r.returnSent or r.exitSent and(r.retrySent or r.returnSent)then return nil end
  if r.retrySent or r.returnSent then
   if r.outcome~='victory'or(not r.fullClear and not r.bossFocused and not r.redGateReturn)or phase<7 then return nil end
  end
- if r.redGateReturn and(not r.returnSent or r.retrySent or(r.rank~='A'and r.rank~='S')or(r.phase~='returning'and r.phase~='returned'))then return nil end
+ if r.redGateReturn and(not r.returnSent or r.retrySent or(r.rank~='B'and r.rank~='A'and r.rank~='S')or(r.phase~='returning'and r.phase~='returned'))then return nil end
  if r.phase=='retrying'and(not r.retrySent or r.returnSent)then return nil end
  if(r.phase=='returning'or r.phase=='returned')and(not r.returnSent or r.retrySent)then return nil end
  if(r.phase=='exiting'or r.phase=='exited')and(not r.exitSent or phase<7)then return nil end
@@ -22425,7 +22543,7 @@ function P.floor(raw)
  return f
 end
 function P.redGate(rank,f)
- local normal=rank=='A'and 25 or rank=='S'and 30 or nil
+ local normal=rank=='B'and 20 or rank=='A'and 25 or rank=='S'and 30 or nil
  if not normal or type(f)~='table'or type(f.rooms)~='table'then return nil end
  if f.totalRooms==normal+1 then return true end
  if f.totalRooms~=normal then return nil end
@@ -22452,7 +22570,7 @@ function P.redFirst(o)
  if o.mode~='dungeon'or not rank or type(s)~='table'or s.gamemodeId~='dungeon'
   or s.activityId~=o.activityId or s.status~='ongoing'or type(s.runId)~='string'or #s.runId==0
   or not finite(s.startedAtServerTime)or s.startedAtServerTime<=0 then return 'unknown' end
- return rank=='A'or rank=='S'
+ return rank=='B'or rank=='A'or rank=='S'
 end
 function P.redCleared(f)
  if type(f)~='table'or type(f.rooms)~='table'or type(f.byId)~='table'then return false end
@@ -22832,7 +22950,7 @@ return function(ports,P,J)
    ports.status('Returning to lobby after Dungeon end; Auto Dungeon will turn OFF on arrival.',false)
    return{kind='wait'}
   end
-  local redMode=o.redGateRepeat==true and(j.rank=='A'or j.rank=='S')
+  local redMode=o.redGateRepeat==true and(j.rank=='B'or j.rank=='A'or j.rank=='S')
   if redMode and s.status=='victory'then
    if o.resultReady~=true or o.lobbyReady~=true then return wait('Waiting for native Dungeon results and lobby return readiness.')end
    local requested,reason=request('lobby',{phase='returning',returnSent=true,redGateReturn=true},{},o)
@@ -22888,10 +23006,10 @@ return function(ports,P,J)
   end
   if s.status~='ongoing'then C.redGateCheck=nil;return results(o,s)end
   if j.phase~='admitted'or not o.floor then C.redGateCheck=nil;return wait('Waiting for coherent current Dungeon room state.')end
-  if o.redGateRepeat==true and(j.rank=='A'or j.rank=='S')then
+  if o.redGateRepeat==true and(j.rank=='B'or j.rank=='A'or j.rank=='S')then
    if not o.floor.byId[o.room]then C.redGateCheck=nil;return wait('Waiting for current Dungeon room membership before checking the red gate.')end
    local red=P.redGate(j.rank,o.floor)
-   if red==nil or j.redGateConfirmed and red~=true then C.redGateCheck=nil;return wait('Waiting for a consistent A/S Dungeon room total.')end
+   if red==nil or j.redGateConfirmed and red~=true then C.redGateCheck=nil;return wait('Waiting for a consistent B/A/S Dungeon room total.')end
    local check=C.redGateCheck;local now=ports.clock()
    if not check or check.run~=j.runId or check.started~=j.startedAt or check.total~=o.floor.totalRooms then
     C.redGateCheck={run=j.runId,started=j.startedAt,total=o.floor.totalRooms,at=now}
@@ -23309,7 +23427,7 @@ function D.ports.load()
   if kind=='exit'then return returnOn and not repeatOn and not red end
   if kind~='retry'and kind~='lobby'then return true end
   local j=D.controller.journal
-  local redReturn=kind=='lobby'and red and not repeatOn and j and(j.rank=='A'or j.rank=='S')
+  local redReturn=kind=='lobby'and red and not repeatOn and j and(j.rank=='B'or j.rank=='A'or j.rank=='S')
   return not returnOn and(repeatOn and not red or redReturn)and U.DungeonRankDropdown and U.DungeonRankDropdown.Value==o.rank and access()==o.access
  end
  local function rejectBinding(o,current,duringDeparture)
