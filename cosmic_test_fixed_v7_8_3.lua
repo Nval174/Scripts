@@ -1,4 +1,4 @@
--- Cosmic Hub v7.8.16 Combat Readiness, Tower Rewards and B Dungeon fix11. Run the complete bundle.
+-- Cosmic Hub v7.8.16 Tower Auto Retry fix12. Run the complete bundle.
 -- BEGIN COSMIC PRESENTS FIX3 UPGRADE
 do
     if game.GameId ~= 10778033190 then return end
@@ -170,7 +170,7 @@ function Boot:armContinuation()
         self:setStatus("Automatic restart unavailable: executor queue/readfile/writefile/loadstring support is required.")
         return false
     end
-    local name = string.format("cosmic_hub_runtime_v7_8_16_combat_tower_fix11_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
+    local name = string.format("cosmic_hub_runtime_v7_8_16_tower_retry_fix12_%d.lua", game.GameId > 0 and game.GameId or game.PlaceId)
     local payload = "local main="..string.format("%q",mainSource).."\nlocal bootstrap="..string.format("%q",bootstrapSource)
         .."\nreturn assert(loadstring(bootstrap))(main,bootstrap)\n"
     local written, result = pcall(writefile, name, payload)
@@ -7540,46 +7540,70 @@ Hub.shouldSkipElementalTowerRewards = function(context)
         and UI.TowerSkipElementalRewardsToggle and UI.TowerSkipElementalRewardsToggle.Value == true or false
 end
 
+Hub.towerAutoRetryEnabled = function()
+    return UI.TowerAutoRetryToggle and UI.TowerAutoRetryToggle.Value == true or false
+end
+
+Hub.canRetryTowerResult = function(context, result)
+    if not Hub.towerAutoRetryEnabled() or not context or not result
+        or (context.kind ~= "infinite" and context.kind ~= "elemental") then return false end
+    local claim = result.claim
+    -- Native Tower results set no_retry once the claim is confirmed.
+    if claim and claim.claimed == true then return false end
+    return claim == nil or Hub.shouldSkipElementalTowerRewards(context) or claim.block == "no_floors"
+end
+
+Hub.canReturnTowerResult = function(context, result)
+    if not context or not result or Hub.canRetryTowerResult(context, result) then return false end
+    if Hub.shouldSkipElementalTowerRewards(context) then return true end
+    local claim = result.claim
+    return claim == nil or claim.claimed == true or claim.block == "no_floors"
+end
+
 Hub.towerSkipStopPending = function()
     local stop = Hub.towerStopAfterRun
-    return stop and stop.reason == "skip_rewards" and stop.waitingLobby == true
-        and stop.generation == CombatState.generation
-        and UI.TowerSkipElementalRewardsToggle and UI.TowerSkipElementalRewardsToggle.Value == true or false
+    return stop and (stop.reason == "skip_rewards" or stop.reason == "tower_result")
+        and stop.waitingLobby == true and stop.generation == CombatState.generation or false
+end
+
+Hub.towerResultCurrent = function(context, snapshot, result, owner, rewardOwner)
+    local now, live = Hub.towerContext(), Hub.towerSnapshot
+    return owner() and rewardOwner() and now and now.kind == context.kind
+        and Hub.towerResult == result and Hub.towerSnapshotMatches(now, live)
+        and live.runId == snapshot.runId and result.runId == snapshot.runId
+        and live.status ~= "ongoing" and live.status ~= "active" and live.status ~= "in_progress"
+end
+
+Hub.towerResultRequestPending = function()
+    local job = Hub.towerNativeJob
+    if not job then return false end
+    if job.thread and coroutine.status(job.thread) == "dead" then Hub.towerNativeJob = nil return false end
+    Hub.towerStatus(L("Aguardando pedido anterior da Torre...", "Waiting for the existing Tower request..."))
+    return true
 end
 
 Hub.tickTowerSkipRewards = function(context, snapshot, result, owner, rewardOwner, flow, generation)
     local function current()
-        return owner() and rewardOwner() and Hub.shouldSkipElementalTowerRewards(Hub.towerContext())
-            and Hub.towerResult == result and Hub.towerSnapshotMatches(Hub.towerContext(), Hub.towerSnapshot)
-            and Hub.towerSnapshot.runId == snapshot.runId and result.runId == snapshot.runId
-            and Hub.towerSnapshot.status ~= "ongoing" and Hub.towerSnapshot.status ~= "active"
-            and Hub.towerSnapshot.status ~= "in_progress"
+        return Hub.towerResultCurrent(context, snapshot, result, owner, rewardOwner)
+            and Hub.canReturnTowerResult(Hub.towerContext(), result)
     end
-    if not current() then return false end
-    local job = Hub.towerNativeJob
-    if job then
-        if job.thread and coroutine.status(job.thread) == "dead" then Hub.towerNativeJob = nil
-        else Hub.towerStatus(L("Aguardando pedido anterior antes de sair...", "Waiting for the existing Tower request before leaving...")) return false end
-    end
+    if not current() or Hub.towerResultRequestPending() then return false end
     local stop = Hub.towerStopAfterRun
     if not stop or stop.runId ~= snapshot.runId or stop.generation ~= generation then
-        stop = { generation = generation, kind = "elemental", runId = snapshot.runId }
+        stop = { generation = generation, kind = context.kind, runId = snapshot.runId }
         Hub.towerStopAfterRun = stop
     end
-    stop.reason, stop.waitingLobby = "skip_rewards", true
+    stop.reason = Hub.shouldSkipElementalTowerRewards(context) and "skip_rewards" or "tower_result"
+    stop.waitingLobby = true
     local function retireUnusedStop()
         local arrived = getCurrentMapId() == "lobby"
             and (getCurrentGamemodeId() == "overworld" or getCurrentGamemodeId() == "lobby")
         if not arrived and Hub.towerStopAfterRun == stop then
             Hub.towerStopAfterRun = nil
-            -- A native run/status change does not edit a UI setting. Correct
-            -- any OFF snapshot written before the cancelled departure yielded.
             Hub.autoSettingsRevision = (Hub.autoSettingsRevision or 0) + 1
             if Hub.queueSettingsSave then Hub.queueSettingsSave() end
         end
     end
-    -- Persist Auto Tower OFF for a possible cross-place arrival without retiring
-    -- the current guarded departure owner before its request is dispatched.
     local saved = not Hub.savingPreferences and Hub.savePersistentTogglesState()
     if not current() then retireUnusedStop() return false end
     if saved ~= true then
@@ -7587,9 +7611,40 @@ Hub.tickTowerSkipRewards = function(context, snapshot, result, owner, rewardOwne
         return false
     end
     flow.continuedRun, flow.continuedAt = snapshot.runId, os.clock()
-    Hub.towerStatus(L("Voltando ao lobby sem pedir resgate...", "Returning to lobby without requesting a reward claim..."))
+    Hub.towerStatus(Hub.shouldSkipElementalTowerRewards(context)
+        and L("Voltando ao lobby sem pedir resgate...", "Returning to lobby without requesting a reward claim...")
+        or L("Torre encerrada; voltando ao lobby...", "Tower run finished; returning to the lobby..."))
     local sent = Hub.sendMatchResultsLeave(current)
     if not current() then retireUnusedStop() end
+    return sent == true
+end
+
+Hub.tickTowerRetry = function(context, snapshot, result, owner, rewardOwner, flow, generation)
+    local function current()
+        return Hub.towerResultCurrent(context, snapshot, result, owner, rewardOwner)
+            and Hub.canRetryTowerResult(Hub.towerContext(), result)
+    end
+    if not current() or Hub.towerResultRequestPending() then return false end
+    local stop = Hub.towerStopAfterRun
+    if stop and stop.generation == generation then
+        Hub.towerStopAfterRun = nil
+        Hub.autoSettingsRevision = (Hub.autoSettingsRevision or 0) + 1
+        if Hub.queueSettingsSave then Hub.queueSettingsSave() end
+    end
+    -- Save the enabled retry policy and repair any earlier OFF departure snapshot.
+    local saved = not Hub.savingPreferences and Hub.savePersistentTogglesState()
+    if not current() then return false end
+    if saved ~= true then
+        Hub.towerStatus(L("Aguardando salvar a repeticao da Torre...", "Waiting to save Tower retry preferences..."))
+        return false
+    end
+    flow.continuedRun, flow.continuedAt = snapshot.runId, os.clock()
+    local sent = sendMatchResultsReplay(current)
+    if current() then
+        Hub.towerStatus(sent == true
+            and L("Retry solicitado; aguardando nova execucao...", "Retry requested; waiting for a new Tower run...")
+            or L("Aguardando Retry nativo disponivel...", "Waiting for the native Tower Retry action..."))
+    end
     return sent == true
 end
 -- END TOWER REWARD POLICY
@@ -7683,12 +7738,16 @@ Hub.tickTowerFlow = function(_, generation)
     if not base() then return false end
     if Hub.consumeTowerStop and Hub.consumeTowerStop(generation, selected) then return false end
     if selected ~= "infinite" and selected ~= "elemental" then Hub.towerStatus(L("Selecione uma torre.", "Select a tower.")) return false end
+    local context, snapshot = Hub.towerContext(), Hub.towerSnapshot
+    local observedRun = context and context.kind == selected and Hub.towerSnapshotMatches(context, snapshot)
+        and snapshot.runId or nil
     local flow = Hub.towerFlow
-    if not flow or flow.generation ~= generation or flow.kind ~= selected or flow.world ~= (Hub.worldCacheEpoch or 0) then
-        flow = { generation = generation, kind = selected, world = Hub.worldCacheEpoch or 0 }
+    if not flow or flow.generation ~= generation or flow.kind ~= selected or flow.world ~= (Hub.worldCacheEpoch or 0)
+        or (observedRun ~= nil and flow.runId ~= observedRun) then
+        -- Claims, errors and departure attempts belong to one confirmed native run.
+        flow = { generation = generation, kind = selected, world = Hub.worldCacheEpoch or 0, runId = observedRun }
         Hub.towerFlow = flow
     end
-    local context, snapshot = Hub.towerContext(), Hub.towerSnapshot
     if context then
         if context.kind ~= selected then
             Hub.towerStatus(L("Outra torre em andamento; retorne ao lobby para trocar.", "Another tower is running; return to the lobby to switch."))
@@ -7717,22 +7776,14 @@ Hub.tickTowerFlow = function(_, generation)
             if flow.continuedRun == snapshot.runId and os.clock() - (flow.continuedAt or 0) < 3 then
                 Hub.towerStatus(L("Aguardando nova tentativa...", "Waiting for the next run...")) return false
             end
-            if Hub.shouldSkipElementalTowerRewards(context) then
+            if Hub.canRetryTowerResult(context, result) then
+                Hub.tickTowerRetry(context, snapshot, result, current, rewardOwner, flow, generation)
+            elseif Hub.shouldSkipElementalTowerRewards(context) or not result.claim or result.claim.block == "no_floors" then
                 Hub.tickTowerSkipRewards(context, snapshot, result, current, rewardOwner, flow, generation)
-                return false
-            end
-            if result.claim and result.claim.claimed ~= true and result.claim.block == "no_floors" then
-                if sendMatchResultsReplay(rewardOwner) and rewardOwner() then flow.continuedRun, flow.continuedAt = snapshot.runId, os.clock() end
             elseif result.claim then
-                -- Auto Tower authorizes the normal claim (including its daily
-                -- allowance/team fatigue). Keep the server's block and no-retry
-                -- behavior, and return home after confirmed payment.
                 if not Hub.tickTowerClaim(result, current, flow, rewardOwner) then return false end
-                if not rewardOwner() then return false end
-                local stop = Hub.towerStopAfterRun
-                if stop and stop.runId == snapshot.runId and stop.generation == generation then stop.waitingLobby = true end
-                if Hub.sendMatchResultsLeave(rewardOwner) and rewardOwner() then flow.continuedRun, flow.continuedAt = snapshot.runId, os.clock() end
-            elseif sendMatchResultsReplay(rewardOwner) and rewardOwner() then flow.continuedRun, flow.continuedAt = snapshot.runId, os.clock() end
+                if rewardOwner() then Hub.tickTowerSkipRewards(context, snapshot, result, current, rewardOwner, flow, generation) end
+            end
             return false
         end
         if Hub.captureTowerFightOwner(generation) then
@@ -7834,6 +7885,8 @@ Hub.consumeTowerStop = function(generation, selected)
     if Runtime.alive and not UI.AutoTowerToggle.Value then
         if stop.reason == "skip_rewards" then
             Hub.towerStatus(L("Voltou ao lobby; Auto Torre parado (pular resgate).", "Returned to lobby; Auto Tower stopped (Skip Elemental Rewards)."))
+        elseif stop.reason == "tower_result" then
+            Hub.towerStatus(L("Torre encerrada; Auto Torre parado no lobby.", "Tower run finished; Auto Tower stopped in the lobby."))
         else
     if Runtime.alive and not UI.AutoTowerToggle.Value then Hub.towerStatus(L("Limite concluído; recompensas resgatadas. Parado no lobby.", "Floor limit completed; rewards claimed. Stopped in the lobby.")) end
         end
@@ -12065,6 +12118,7 @@ Hub.settingsActivationReady = function(id)
         return not Hub.pendingSettingsControls.TowerKindSelect
             and not Hub.pendingSettingsControls.TowerTargetPrioritySelect
             and not Hub.pendingSettingsControls.TowerSkipElementalRewards
+            and not Hub.pendingSettingsControls.TowerAutoRetry
             and not Hub.pendingSettingsControls.TowerAutoForfeit and not Hub.pendingSettingsControls.TowerForfeitFloor
             and Hub.getSelectedTowerKind and Hub.getSelectedTowerKind() ~= nil
     end
@@ -12199,7 +12253,7 @@ end
 
 local function addHubControl(tab, method, idOrConfig, config)
     local original = config or idOrConfig
-    if not Hub.allowDescriptions and idOrConfig ~= "TowerSkipElementalRewards" and idOrConfig ~= "TowerForfeitFloor" and original.Description ~= nil then
+    if not Hub.allowDescriptions and idOrConfig ~= "TowerSkipElementalRewards" and idOrConfig ~= "TowerForfeitFloor" and idOrConfig ~= "TowerAutoRetry" and original.Description ~= nil then
         original = table.clone(original)
         original.Description = nil
     end
@@ -13254,10 +13308,14 @@ Hub.buildTowerTab = function()
         Default = 1,
     })
     localizeChoices(UI.TowerPriorityDropdown, RAID_PRIORITY_CHOICES)
+    UI.TowerAutoRetryToggle = addHubControl(Tabs.Tower, "AddToggle", "TowerAutoRetry", {
+        Title = T("Retry Automatico da Torre", "Auto Retry Tower"), Default = false,
+        Description = T("Repete resultados permitidos. Pular Recompensas Elementais evita o resgate; resultados elementais ja resgatados voltam ao lobby.", "Retry eligible Tower results. Skip Elemental Rewards prevents claiming; claimed Elemental results return to the lobby."),
+    })
     UI.TowerSkipElementalRewardsToggle = addHubControl(Tabs.Tower, "AddToggle", "TowerSkipElementalRewards", {
         Title = T("Pular Recompensas Elementais", "Skip Elemental Rewards"),
         Default = false,
-        Description = T("Somente Elemental: sai dos resultados sem pedir resgate e para Auto Torre no lobby. Ignora recompensas nao resgatadas.", "Elemental only: leave results without requesting a claim and stop Auto Tower in the lobby. Skips unclaimed rewards."),
+        Description = T("Somente Elemental: nao pede resgate. Auto Retry repete; sem Retry, volta e para no lobby.", "Elemental only: do not request reward claims. Auto Retry repeats the run; otherwise return and stop in the lobby."),
     })
     UI.TowerAutoForfeitToggle = addHubControl(Tabs.Tower, "AddToggle", "TowerAutoForfeit", {
         Title = T("Auto Desistir (Elemental)", "Auto Forfeit (Elemental)"),
@@ -13265,7 +13323,7 @@ Hub.buildTowerTab = function()
     })
     UI.TowerForfeitFloorInput = addHubControl(Tabs.Tower, "AddInput", "TowerForfeitFloor", {
         Title = T("Andar de Desistência Elemental", "Elemental Forfeit Floor"),
-        Description = T("Conclui este andar e desiste; segue a opcao de recompensas antes de parar no lobby.", "Clear this floor and forfeit; the reward policy applies before stopping in the lobby."),
+        Description = T("Conclui o andar e desiste; segue as opcoes de recompensas e Retry.", "Clear this floor and forfeit, then follow the reward and Auto Retry settings."),
         Default = "20",
         Numeric = true,
         Finished = true,
